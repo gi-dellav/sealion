@@ -44,6 +44,12 @@ pub const OBJECT_SHAPE_OFFSET: i32 = 0;
 /// `Vec<f64>` data pointer that holds the property values.
 pub const OBJECT_SLOTS_OFFSET: i32 = 8;
 
+/// Byte offset of the cached length in the vtable every `JsString` points at: a
+/// compiled `s.length` loads it as a `usize` instead of calling a helper. The
+/// vtable is `repr(C)` with five function pointers ahead of `len`;
+/// `jit` asserts the value against the string crate's own offset.
+pub const STRING_LENGTH_OFFSET: i32 = 40;
+
 /// Runtime entry points that implement string semantics.
 ///
 /// The AOT backend leaves this unset and rejects string literals; the dynamic
@@ -81,6 +87,9 @@ pub struct ArrayOps {
 pub struct ObjectOps {
     /// Allocates an empty object and returns its raw pointer bits.
     pub new: FuncRef,
+    /// Allocates an object literal in one call: `count`, then the keys and the
+    /// values, each as a `count`-long buffer.
+    pub literal: FuncRef,
     pub get: FuncRef,
     pub set: FuncRef,
     /// `get`/`set` on an inline-cache miss: they also record the receiver's
@@ -557,11 +566,51 @@ pub fn to_int32(
     strings: Option<&StringOps>,
 ) -> Value {
     let value = to_number(builder, value, strings);
+    // Any number in `(-2**31 - 1, 2**31)` truncates to its own `ToInt32`, so the
+    // common case is one instruction instead of a `fmod` libm call. Only the
+    // out-of-range values (`NaN` takes this branch too, `fcmp` being ordered)
+    // need the modulus.
+    let below_zero = builder.ins().f64const(-2_147_483_649.0);
+    let above_zero = builder.ins().f64const(2_147_483_648.0);
+    let above = builder.ins().fcmp(FloatCC::GreaterThan, value, below_zero);
+    let below = builder.ins().fcmp(FloatCC::LessThan, value, above_zero);
+    let in_range = builder.ins().band(above, below);
+
+    let narrow = builder.create_block();
+    let wide = builder.create_block();
+    let join = builder.create_block();
+    builder.append_block_param(join, types::I32);
+    builder.ins().brif(in_range, narrow, &[], wide, &[]);
+
+    builder.switch_to_block(narrow);
+    let narrowed = builder.ins().fcvt_to_sint_sat(types::I32, value);
+    builder.ins().jump(join, &[BlockArg::Value(narrowed)]);
+
+    builder.switch_to_block(wide);
     let modulus = builder.ins().f64const(TWO_POW_32);
     let call = builder.ins().call(fmod_ref, &[value, modulus]);
     let remainder = builder.inst_results(call)[0];
     let wide = builder.ins().fcvt_to_sint_sat(types::I64, remainder);
-    builder.ins().ireduce(types::I32, wide)
+    let reduced = builder.ins().ireduce(types::I32, wide);
+    builder.ins().jump(join, &[BlockArg::Value(reduced)]);
+
+    builder.switch_to_block(join);
+    builder.block_params(join)[0]
+}
+
+/// [`to_int32`] of a number the compiler already knows: the same `ToInt32`
+/// arithmetic, evaluated at compile time so that a literal operand of a bitwise
+/// operator folds away instead of emitting the conversion.
+#[must_use]
+pub fn to_int32_const(value: f64) -> i64 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let mut remainder = value.trunc() % TWO_POW_32;
+    if remainder < 0.0 {
+        remainder += TWO_POW_32;
+    }
+    i64::from(remainder as u32 as i32)
 }
 
 pub fn from_int32(builder: &mut FunctionBuilder, value: Value) -> Value {

@@ -141,6 +141,50 @@ fn concat() {
 }
 
 #[test]
+fn concat_owned_keeps_long_results_lazy() {
+    let mut acc = JsString::from("");
+    let mut expected = String::new();
+    for index in 0..500 {
+        let piece = format!("{index},");
+        expected.push_str(&piece);
+        acc = JsString::concat_owned(acc, JsString::from(piece.as_str()));
+    }
+    assert_eq!(acc.kind(), JsStringKind::Rope);
+    assert_eq!(acc.len(), expected.len());
+    assert_eq!(acc.to_std_string().unwrap(), expected);
+    // Reading the characters flattens once and the rope answers from the copy
+    // afterwards, so the second read is not a fresh concatenation.
+    assert_eq!(acc.as_str().len(), expected.len());
+    assert_eq!(acc.to_std_string().unwrap(), expected);
+}
+
+#[test]
+fn concat_owned_short_results_stay_flat() {
+    let sum = JsString::concat_owned(JsString::from("hello"), JsString::from("world"));
+    assert_ne!(sum.kind(), JsStringKind::Rope);
+    assert_eq!(&sum, "helloworld");
+
+    let empty = JsString::concat_owned(JsString::from(""), JsString::from("tail"));
+    assert_eq!(&empty, "tail");
+    let empty = JsString::concat_owned(JsString::from("head"), JsString::from(""));
+    assert_eq!(&empty, "head");
+}
+
+#[test]
+fn a_deep_rope_flattens_and_drops_without_recursing() {
+    // A concatenation loop builds a left-leaning spine; flattening and
+    // releasing it must both be iterative, or either would overflow the stack.
+    let mut acc = JsString::from("");
+    for _ in 0..100_000 {
+        acc = JsString::concat_owned(acc, JsString::from("abcdefgh"));
+    }
+    assert_eq!(acc.len(), 100_000 * 8);
+    assert_eq!(acc.code_unit_at(0), Some(u16::from(b'a')));
+    assert_eq!(acc.code_unit_at(799_999), Some(u16::from(b'h')));
+    drop(acc);
+}
+
+#[test]
 fn trim_start_non_ascii_to_ascii() {
     let s = "\u{2029}abc";
     let x = JsString::from(s);

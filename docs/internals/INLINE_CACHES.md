@@ -12,9 +12,12 @@ the dynamic (JIT) runtime off the slow path:
    served and the slot that shape gave the key, and serves a same-shape receiver
    inline.
 
-Together with allocation-free method-name dispatch (section 6) these turned the
-`perfbench/objprops` case from ~102x the C time to ~27x, and `perfbench/charmix`
-from ~48x to ~28x.
+Together with allocation-free method-name dispatch (section 6) these took a
+property-assignment loop over four names from ~102x the C time to ~27x. The
+benchmark cases that motivated them have since been retired from `perfbench`
+because their C baseline (under 5 ms) makes the process-startup overhead a
+larger share of the ratio than the work being measured; the improvements they
+measured still hold.
 
 The code lives in `sealion-engine/src/compiler/object.rs` (codegen),
 `sealion-engine/src/jit/objects.rs` (the object model) and

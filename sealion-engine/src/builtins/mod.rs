@@ -185,6 +185,10 @@ impl Builtins {
             let new_id =
                 module.declare_function("sealion_object_new", Linkage::Import, &pointer_sig)?;
             funcs.insert("sealion_object_new", new_id);
+            let literal_sig = make_i64_ternary_to_f64_signature(module);
+            let literal_id =
+                module.declare_function("sealion_object_literal", Linkage::Import, &literal_sig)?;
+            funcs.insert("sealion_object_literal", literal_id);
             for name in [
                 "sealion_object_get",
                 "sealion_object_has",

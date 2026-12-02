@@ -26,6 +26,7 @@
 //! real prototype objects, so `Array.prototype` is an ordinary object that users
 //! can still extend. See `docs/internals/OBJECTS.md`.
 
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::sync::{Mutex, OnceLock};
 
@@ -37,7 +38,7 @@ use super::strings::{
     is_object, method_property, string_pointer, tagged_bool, tagged_null, tagged_string,
     tagged_undefined, to_js_string, with_string,
 };
-use crate::value::{PAYLOAD_MASK, TAG_NULL, TAG_OBJECT, TAG_STRING};
+use crate::value::{PAYLOAD_MASK, TAG_NULL, TAG_OBJECT, TAG_STRING, TAG_UNDEFINED};
 
 /// How far a property lookup may walk a prototype chain. Cycles are refused by
 /// `Object.setPrototypeOf`/`__proto__`, so this only bounds a corrupt chain.
@@ -520,8 +521,125 @@ fn with_property_key<R>(key: f64, f: impl FnOnce(&JsString) -> R) -> R {
     f(&key)
 }
 
+/// `key` as an array index: a non-negative integer below `2**32 - 1`, the range
+/// a canonical index name covers.
+///
+/// Tagged values, fractions and out-of-range numbers are refused, which sends
+/// the access down the ordinary `ToPropertyKey` route.
+fn array_index(key: f64) -> Option<usize> {
+    if key.to_bits() >> 48 >= TAG_UNDEFINED || key < 0.0 || key >= 4_294_967_295.0 {
+        return None;
+    }
+    let index = key as usize;
+    (index as f64 == key).then_some(index)
+}
+
+/// The dense element `key` names, when the receiver is an array that has it.
+///
+/// `a[i]` used to build the string `"i"`, probe the interner with it and parse
+/// the digits back out; a numeric key finds the element directly. A missing
+/// element falls back to the general path so that the prototype chain and the
+/// named-property table still answer.
+fn numeric_element(object: f64, key: f64) -> Option<f64> {
+    let index = array_index(key)?;
+    let object = object_pointer(object)?;
+    let elements = unsafe { (*object).elements.as_ref()? };
+    elements.get(index).copied()
+}
+
+/// `a[i] = value` for a numeric key; `false` when the receiver is not an array
+/// or the key is not an index, which sends the write down the general path.
+fn set_numeric_element(object: f64, key: f64, value: f64) -> bool {
+    let Some(index) = array_index(key) else {
+        return false;
+    };
+    let Some(object) = object_pointer(object) else {
+        return false;
+    };
+    let Some(elements) = (unsafe { (*object).elements.as_mut() }) else {
+        return false;
+    };
+    if index >= elements.len() {
+        elements.resize(index + 1, tagged_undefined());
+    }
+    elements[index] = value;
+    true
+}
+
 extern "C" fn sealion_object_new() -> u64 {
     new_object() as u64
+}
+
+/// Canonical shapes of object literals, keyed by the interned keys a site
+/// passes. Shapes are derived through `Shape::transition` from the empty shape,
+/// so an entry always names the same shape the property-by-property route would
+/// have produced and the inline caches keep comparing one pointer.
+static LITERAL_SHAPES: OnceLock<Mutex<HashMap<Vec<u64>, usize>>> = OnceLock::new();
+
+/// The canonical shape of an object literal with `keys`.
+///
+/// The compiler only takes this path for literals whose keys are distinct
+/// string names other than `__proto__`, so they can be trusted. `None` means a
+/// key was not a string after all, which sends the object back to the general
+/// path.
+fn literal_shape(keys: &[f64]) -> Option<*const Shape> {
+    if keys.iter().any(|key| key.to_bits() >> 48 != TAG_STRING) {
+        return None;
+    }
+    let identity: Vec<u64> = keys.iter().map(|key| key.to_bits()).collect();
+    let mut cache = LITERAL_SHAPES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&shape) = cache.get(&identity) {
+        return Some(shape as *const Shape);
+    }
+    let mut shape = empty_shape();
+    for key in keys {
+        with_string(*key, |key| {
+            // SAFETY: `shape` is a leaked, canonical shape for the whole process.
+            shape = unsafe { (*shape).transition(key) };
+        });
+    }
+    cache.insert(identity, shape as usize);
+    Some(shape)
+}
+
+/// `{ key: value, ... }`: allocates the object with its final shape and copies
+/// the values in one pass, instead of a `set` per property walking the shape
+/// and appending a slot each time.
+///
+/// A literal whose keys are not all distinct strings falls back to the
+/// property-by-property route, which is also what an object spread needs.
+extern "C" fn sealion_object_literal(count: u64, keys: *const f64, values: *const f64) -> f64 {
+    let count = count as usize;
+    if count == 0 {
+        return tagged_object(new_object());
+    }
+    // SAFETY: the caller passes exactly `count` words in each buffer.
+    let (keys, values) = unsafe {
+        (
+            std::slice::from_raw_parts(keys, count),
+            std::slice::from_raw_parts(values, count),
+        )
+    };
+    let object = alloc_object(Some(object_prototype()));
+    let Some(shape) = literal_shape(keys) else {
+        for (key, value) in keys.iter().zip(values) {
+            // `set_value`, not `set_named`: the fallback has to keep the
+            // `__proto__` accessor and the array-element rules.
+            set_value(tagged_object(object), &property_key(*key), *value);
+        }
+        return tagged_object(object);
+    };
+    unsafe {
+        (*object).shape = shape;
+        (*object).slots.reserve(count);
+        for value in values {
+            (*object).slots.push(*value);
+        }
+    }
+    tagged_object(object)
 }
 
 fn get_value(object: f64, key: &JsString) -> f64 {
@@ -552,6 +670,9 @@ fn get_value(object: f64, key: &JsString) -> f64 {
 }
 
 extern "C" fn sealion_object_get(object: f64, key: f64) -> f64 {
+    if let Some(value) = numeric_element(object, key) {
+        return value;
+    }
     with_property_key(key, |key| get_value(object, key))
 }
 
@@ -580,6 +701,9 @@ fn set_value(object: f64, key: &JsString, value: f64) -> f64 {
 }
 
 extern "C" fn sealion_object_set(object: f64, key: f64, value: f64) -> f64 {
+    if set_numeric_element(object, key, value) {
+        return value;
+    }
     with_property_key(key, |key| set_value(object, key, value))
 }
 
@@ -636,6 +760,9 @@ fn fill_cache(cache: *mut u64, shape: *const Shape, index: usize) {
 /// `size`, a method table entry, a prototype hit) leaves it alone, so the site
 /// keeps taking the slow path, which is always correct.
 extern "C" fn sealion_object_get_cached(object: f64, key: f64, cache: *mut u64) -> f64 {
+    if let Some(value) = numeric_element(object, key) {
+        return value;
+    }
     with_property_key(key, |key| {
         if let Some(pointer) = object_pointer(object) {
             let receiver = unsafe { &*pointer };
@@ -650,6 +777,9 @@ extern "C" fn sealion_object_get_cached(object: f64, key: f64, cache: *mut u64) 
 
 /// `object[key] = value` for a statically named key, on an inline-cache miss.
 extern "C" fn sealion_object_set_cached(object: f64, key: f64, value: f64, cache: *mut u64) -> f64 {
+    if set_numeric_element(object, key, value) {
+        return value;
+    }
     with_property_key(key, |key| {
         let result = set_value(object, key, value);
         if let Some(pointer) = object_pointer(object) {
@@ -855,6 +985,7 @@ extern "C" fn sealion_instanceof(value: f64, constructor: f64) -> f64 {
 pub(super) fn lookup(name: &str) -> Option<usize> {
     Some(match name {
         "sealion_object_new" => sealion_object_new as *const () as usize,
+        "sealion_object_literal" => sealion_object_literal as *const () as usize,
         "sealion_object_get" => sealion_object_get as *const () as usize,
         "sealion_object_get_cached" => sealion_object_get_cached as *const () as usize,
         "sealion_object_set" => sealion_object_set as *const () as usize,
@@ -879,6 +1010,14 @@ pub(super) fn lookup(name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_string_length_offset_matches_the_string_vtable() {
+        assert_eq!(
+            crate::value::STRING_LENGTH_OFFSET as usize,
+            sealion_string::JsString::VTABLE_LEN_OFFSET
+        );
+    }
 
     #[test]
     fn the_inline_cache_offsets_match_the_object_layout() {

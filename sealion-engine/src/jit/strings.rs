@@ -228,7 +228,9 @@ extern "C" fn sealion_string_add(lhs: f64, rhs: f64) -> f64 {
     if is_string(lhs) || is_string(rhs) || is_object(lhs) || is_object(rhs) {
         let lhs = to_js_string(lhs);
         let rhs = to_js_string(rhs);
-        tagged_string(JsString::concat(lhs.as_str(), rhs.as_str()))
+        // Both operands are already owned, so a long result can keep them apart
+        // instead of copying the accumulator on every `+=` in a loop.
+        tagged_string(JsString::concat_owned(lhs, rhs))
     } else {
         to_number_value(lhs) + to_number_value(rhs)
     }

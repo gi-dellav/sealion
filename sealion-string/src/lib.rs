@@ -29,7 +29,7 @@ use crate::display::{JsStrDisplayEscaped, JsStrDisplayLossy, JsStringDebugInfo};
 use crate::iter::CodePointsIter;
 use crate::r#type::{Latin1, Utf16};
 pub use crate::vtable::StaticString;
-use crate::vtable::{SequenceString, SliceString};
+use crate::vtable::{RopeString, SequenceString, SliceString};
 #[doc(inline)]
 pub use crate::{
     builder::{CommonJsStringBuilder, Latin1JsStringBuilder, Utf16JsStringBuilder},
@@ -114,6 +114,9 @@ pub(crate) enum JsStringKind {
 
     /// A static string that is valid for `'static` lifetime.
     Static = 3,
+
+    /// the concatenation of two strings, kept apart. See [`RopeString`].
+    Rope = 4,
 }
 
 /// A Latin1 or UTF-16–encoded, reference counted, immutable string.
@@ -533,6 +536,12 @@ static_assertions::const_assert!(align_of::<*const JsStr<'static>>() >= 2);
 
 /// Dealing with inner types.
 impl JsString {
+    /// Byte offset of the cached `len` field in the vtable every string points
+    /// at. Compiled code loads `string.length` from here as a `usize` instead
+    /// of calling a host helper, so `jit::objects::get_named` can answer the
+    /// property with a single load.
+    pub const VTABLE_LEN_OFFSET: usize = std::mem::offset_of!(JsStringVTable, len);
+
     /// Check if this is a static string.
     #[inline]
     #[must_use]
@@ -627,6 +636,37 @@ impl JsString {
     #[must_use]
     pub fn concat(x: JsStr<'_>, y: JsStr<'_>) -> Self {
         Self::concat_array(&[x, y])
+    }
+
+    /// Creates a new [`JsString`] from the concatenation of `x` and `y`, when the
+    /// caller owns both.
+    ///
+    /// A short result is copied into one sequence string, but a longer one keeps
+    /// the operands apart as a [`RopeString`], so that appending to an
+    /// accumulator in a loop costs one leaf per append instead of one copy of
+    /// the whole accumulator. [`JsString::as_str`] flattens a rope on demand and
+    /// remembers the result.
+    #[inline]
+    #[must_use]
+    pub fn concat_owned(x: Self, y: Self) -> Self {
+        /// Below this combined length, one exact-size copy is cheaper than a
+        /// rope node: the copy costs one allocation and one memcpy of data that
+        /// already sits in cache, the node costs an allocation of its own plus
+        /// the flattening bookkeeping.
+        const ROPE_THRESHOLD: usize = 64;
+
+        if x.is_empty() {
+            return y;
+        }
+        if y.is_empty() {
+            return x;
+        }
+        if x.len().saturating_add(y.len()) < ROPE_THRESHOLD {
+            return Self::concat(x.as_str(), y.as_str());
+        }
+        // SAFETY: `RopeString::new` allocates a valid rope vtable as its first
+        // field, which is the invariant `JsString` requires.
+        unsafe { Self::from_ptr(RopeString::new(x, y).cast()) }
     }
 
     /// Creates a new [`JsString`] from the concatenation of every element of

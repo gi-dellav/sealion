@@ -126,6 +126,20 @@ pub(super) fn expr_is_number<'a>(ctx: &CodegenCtx<'a>, expr: &Expression<'a>) ->
     known_number_expr(ctx.program, ctx.builtins, ctx.numeric, ctx.scope, expr)
 }
 
+/// The value of `expr` when it is written as a number literal (optionally
+/// negated or parenthesised), so that an operand of `%`, `<<` or `^` folds to a
+/// constant instead of being converted at run time.
+pub(super) fn number_literal(expr: &Expression<'_>) -> Option<f64> {
+    match expr {
+        Expression::NumericLiteral(literal) => Some(literal.value),
+        Expression::ParenthesizedExpression(paren) => number_literal(&paren.expression),
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::UnaryNegation => {
+            number_literal(&unary.argument).map(|value| -value)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn binding_is_number(ctx: &CodegenCtx<'_>, name: &str) -> bool {
     resolve_binding(ctx.program, ctx.scope, name).is_some_and(|key| ctx.numeric.contains(&key))
 }

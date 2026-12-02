@@ -10,7 +10,9 @@
 //! prototype hit — falls back to the host helper, which refills the cache when
 //! the key is an own slot.
 
-use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlags, Value, types};
+use cranelift_codegen::ir::{
+    BlockArg, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value, types,
+};
 use cranelift_frontend::FunctionBuilder;
 use oxc_ast::ast::{ObjectExpression, ObjectPropertyKind, PropertyKey};
 
@@ -98,8 +100,33 @@ pub(super) fn get_named(
     let join = builder.create_block();
     builder.append_block_param(join, types::F64);
 
-    let is_object = value::is_object(builder, object);
-    builder.ins().brif(is_object, probe, &[], slow, &[]);
+    // `s.length` is a word in the string's own vtable, so a string receiver
+    // answers it with one load instead of a host call. The extra check is only
+    // emitted for this one property name.
+    if name == "length" && ctx.strings.is_some() {
+        let text = builder.create_block();
+        let object_check = builder.create_block();
+        let string = value::is_string(builder, object);
+        builder.ins().brif(string, text, &[], object_check, &[]);
+
+        builder.switch_to_block(text);
+        let pointer = value::payload(builder, object);
+        let length = builder.ins().load(
+            types::I64,
+            MemFlags::new(),
+            pointer,
+            value::STRING_LENGTH_OFFSET,
+        );
+        let length = builder.ins().fcvt_from_uint(types::F64, length);
+        builder.ins().jump(join, &[BlockArg::Value(length)]);
+
+        builder.switch_to_block(object_check);
+        let is_object = value::is_object(builder, object);
+        builder.ins().brif(is_object, probe, &[], slow, &[]);
+    } else {
+        let is_object = value::is_object(builder, object);
+        builder.ins().brif(is_object, probe, &[], slow, &[]);
+    }
 
     builder.switch_to_block(probe);
     let pointer = value::payload(builder, object);
@@ -228,8 +255,36 @@ pub(super) fn compile_object_literal<'a>(
     flow: &mut Flow<'a>,
     object: &'a ObjectExpression<'a>,
 ) -> Result<Value, Error> {
-    let new = ops(ctx)?.new;
-    let call = builder.ins().call(new, &[]);
+    let ops = ops(ctx)?;
+    let mut names = Vec::with_capacity(object.properties.len());
+    for property in &object.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            names.clear();
+            break;
+        };
+        // `{__proto__: p}` sets the prototype instead of defining a property,
+        // and a repeated name shares one slot, so both of those (and a computed
+        // key) keep the property-by-property path that implements them.
+        let Some(name) = property
+            .key
+            .static_name()
+            .filter(|_| !property.kind.is_accessor())
+        else {
+            names.clear();
+            break;
+        };
+        let name = name.display().to_string();
+        if name == "__proto__" || names.contains(&name) {
+            names.clear();
+            break;
+        }
+        names.push(name);
+    }
+    if !names.is_empty() && names.len() <= MAX_LITERAL_PROPERTIES {
+        return compile_literal(builder, ctx, flow, &ops, object, &names);
+    }
+
+    let call = builder.ins().call(ops.new, &[]);
     let pointer = builder.inst_results(call)[0];
     let result = value::object(builder, pointer);
 
@@ -250,4 +305,55 @@ pub(super) fn compile_object_literal<'a>(
     }
 
     Ok(result)
+}
+
+/// How many properties a literal may have and still take the one-call path; the
+/// keys and values travel in two stack buffers of this many words.
+const MAX_LITERAL_PROPERTIES: usize = 32;
+
+/// Compiles a literal whose property names are all known into a single call
+/// that builds the object with its final shape.
+fn compile_literal<'a>(
+    builder: &mut FunctionBuilder,
+    ctx: &CodegenCtx<'a>,
+    flow: &mut Flow<'a>,
+    ops: &value::ObjectOps,
+    object: &'a ObjectExpression<'a>,
+    names: &[String],
+) -> Result<Value, Error> {
+    let words = 8 * names.len() as u32;
+    let slot = |builder: &mut FunctionBuilder| {
+        let index = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            words,
+            3,
+        ));
+        builder.ins().stack_addr(types::I64, index, 0)
+    };
+    let keys = slot(builder);
+    let values = slot(builder);
+
+    // Static keys have no side effects, so resolving them all first is
+    // observationally the same as resolving each one before its value.
+    for (index, name) in names.iter().enumerate() {
+        let key = static_key(builder, ctx, name)?;
+        builder
+            .ins()
+            .store(MemFlags::new(), key, keys, (8 * index) as i32);
+    }
+    for (index, property) in object.properties.iter().enumerate() {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            return Err(Error::Unsupported(
+                "object spread is not supported".to_string(),
+            ));
+        };
+        let value = compile_expr(builder, ctx, flow, &property.value)?;
+        builder
+            .ins()
+            .store(MemFlags::new(), value, values, (8 * index) as i32);
+    }
+
+    let count = builder.ins().iconst(types::I64, names.len() as i64);
+    let call = builder.ins().call(ops.literal, &[count, keys, values]);
+    Ok(builder.inst_results(call)[0])
 }

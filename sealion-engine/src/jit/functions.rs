@@ -12,6 +12,8 @@
 //! returns a new function record whose entry point forwards to the target with
 //! the bound arguments prepended.
 
+use std::cell::Cell;
+
 use sealion_string::JsString;
 
 use super::arrays::{arg, arg_count, is_array};
@@ -45,10 +47,63 @@ pub(super) fn code_and_env(value: f64) -> Option<(usize, i64)> {
         as i64))
 }
 
+/// Words in a function record: `[entry point, environment, properties, constructible]`.
+const RECORD_WORDS: usize = 4;
+
+/// Words reserved per arena chunk. Records are never freed — like every other
+/// heap value in this runtime — so a bump arena in front of the allocator turns
+/// the `Box::new` of a method record into a pointer increment. A
+/// `receiver.method(...)` access built one of these on every evaluation.
+const ARENA_WORDS: usize = 8192;
+
+#[derive(Clone, Copy)]
+struct Arena {
+    next: *mut u64,
+    end: *mut u64,
+}
+
+thread_local! {
+    static ARENA: Cell<Arena> = const {
+        Cell::new(Arena { next: std::ptr::null_mut(), end: std::ptr::null_mut() })
+    };
+}
+
+/// A four-word record from this thread's arena, for `new_record` to fill in.
+fn allocate_record() -> *mut u64 {
+    ARENA.with(|arena| {
+        let mut state = arena.get();
+        if state.next == state.end {
+            let layout = std::alloc::Layout::array::<u64>(ARENA_WORDS)
+                .expect("record arena size does not overflow");
+            // SAFETY: the layout is non-zero, and a null result is handled.
+            let chunk = unsafe { std::alloc::alloc(layout) }.cast::<u64>();
+            if chunk.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            state.next = chunk;
+            // SAFETY: `chunk` addresses `ARENA_WORDS` valid words.
+            state.end = unsafe { chunk.add(ARENA_WORDS) };
+        }
+        let record = state.next;
+        // SAFETY: `next` stays within the chunk, which is one word past `end`
+        // only after the last record of a chunk has been handed out.
+        state.next = unsafe { state.next.add(RECORD_WORDS) };
+        arena.set(state);
+        record
+    })
+}
+
 /// Allocates a function record. `constructible` decides whether `new` accepts
 /// the value and whether it owns a `prototype` property.
 pub(super) fn new_record(code: usize, env: u64, constructible: bool) -> f64 {
-    let record = Box::into_raw(Box::new([code as u64, env, 0, u64::from(constructible)]));
+    let record = allocate_record();
+    // SAFETY: `allocate_record` returns RECORD_WORDS words nobody else holds.
+    unsafe {
+        record.write(code as u64);
+        record.add(1).write(env);
+        record.add(2).write(0);
+        record.add(3).write(u64::from(constructible));
+    }
     f64::from_bits((TAG_FUNCTION << 48) | (record as u64 & PAYLOAD_MASK))
 }
 
@@ -106,14 +161,10 @@ pub(super) fn method_property(value: f64, key: &JsString) -> Option<f64> {
         return None;
     }
     let method = method(key)?;
-    let record = Box::into_raw(Box::new([
-        method as usize as u64,
+    Some(new_record(
+        method as usize,
         value.to_bits() & PAYLOAD_MASK,
-        0,
-        0,
-    ]));
-    Some(f64::from_bits(
-        (TAG_FUNCTION << 48) | (record as u64 & PAYLOAD_MASK),
+        false,
     ))
 }
 

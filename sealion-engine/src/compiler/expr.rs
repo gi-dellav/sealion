@@ -15,7 +15,7 @@ use super::call::{
 };
 use super::chain::compile_chain;
 use super::class::compile_class;
-use super::numeric::{binding_is_number, expr_is_number, number_value};
+use super::numeric::{binding_is_number, expr_is_number, number_literal, number_value};
 use super::object::{self, compile_object_literal};
 use super::stmt::compile_condition;
 use super::support::{
@@ -311,11 +311,22 @@ pub(super) fn compile_binary<'a>(
             op,
             lhs,
             rhs,
-            expr_is_number(ctx, &binary.left),
-            expr_is_number(ctx, &binary.right),
+            Operands::new(
+                expr_is_number(ctx, &binary.left),
+                expr_is_number(ctx, &binary.right),
+                number_literal(&binary.right),
+            ),
         )
     } else if op.is_bitwise() {
-        Ok(compile_bitwise(builder, ctx, op, lhs, rhs))
+        Ok(compile_bitwise(
+            builder,
+            ctx,
+            op,
+            lhs,
+            rhs,
+            number_literal(&binary.left),
+            number_literal(&binary.right),
+        ))
     } else if op.is_equality() || op.is_compare() {
         compile_relational(
             builder,
@@ -397,15 +408,40 @@ pub(super) fn compile_logical<'a>(
     Ok(builder.use_var(result_var))
 }
 
+/// What the compiler already knows about the operands of an arithmetic or
+/// bitwise operator, so that `ToNumber` and the constant folds can be skipped.
+#[derive(Clone, Copy)]
+pub(super) struct Operands {
+    pub lhs_numeric: bool,
+    pub rhs_numeric: bool,
+    /// The right-hand operand is a number literal, so its `ToInt32` and its
+    /// value are known at compile time.
+    pub rhs_literal: Option<f64>,
+}
+
+impl Operands {
+    fn new(lhs_numeric: bool, rhs_numeric: bool, rhs_literal: Option<f64>) -> Self {
+        Self {
+            lhs_numeric,
+            rhs_numeric,
+            rhs_literal,
+        }
+    }
+}
+
 pub(super) fn compile_arithmetic(
     builder: &mut FunctionBuilder,
     ctx: &CodegenCtx<'_>,
     op: BinaryOperator,
     lhs: Value,
     rhs: Value,
-    lhs_numeric: bool,
-    rhs_numeric: bool,
+    operands: Operands,
 ) -> Result<Value, Error> {
+    let Operands {
+        lhs_numeric,
+        rhs_numeric,
+        rhs_literal,
+    } = operands;
     if op == BinaryOperator::Addition
         && !(lhs_numeric && rhs_numeric)
         && let Some(value) = value::add(builder, lhs, rhs, ctx.strings.as_ref())
@@ -419,7 +455,7 @@ pub(super) fn compile_arithmetic(
         BinaryOperator::Subtraction => builder.ins().fsub(lhs, rhs),
         BinaryOperator::Multiplication => builder.ins().fmul(lhs, rhs),
         BinaryOperator::Division => builder.ins().fdiv(lhs, rhs),
-        BinaryOperator::Remainder => call_fmod(builder, ctx.fmod_ref, lhs, rhs),
+        BinaryOperator::Remainder => compile_remainder(builder, ctx, lhs, rhs, rhs_literal),
         BinaryOperator::Exponential => call_pow(builder, ctx.pow_ref, lhs, rhs),
         other => {
             return Err(Error::Unsupported(format!(
@@ -430,6 +466,75 @@ pub(super) fn compile_arithmetic(
     Ok(value)
 }
 
+/// `lhs % rhs`, without a libm call when the divisor is a small integer.
+///
+/// For an integral divisor `c` in `1..=2**21` and a dividend below `2**31` the
+/// quotient is small enough that IEEE division and truncation give exactly the
+/// integer `fmod` would return, so one `fdiv`/`trunc`/`fmul`/`fsub` replaces a
+/// call. `fabs(lhs) < 2**31` is false for `NaN` and infinities, which keeps
+/// `fmod`'s answers for those, and the sign of the result still follows the
+/// dividend.
+fn compile_remainder(
+    builder: &mut FunctionBuilder,
+    ctx: &CodegenCtx<'_>,
+    lhs: Value,
+    rhs: Value,
+    divisor: Option<f64>,
+) -> Value {
+    let Some(divisor) = divisor
+        .filter(|divisor| *divisor >= 1.0 && *divisor <= 2_097_152.0 && divisor.fract() == 0.0)
+    else {
+        return call_fmod(builder, ctx.fmod_ref, lhs, rhs);
+    };
+    let limit = builder.ins().f64const(2_147_483_648.0);
+    let magnitude = builder.ins().fabs(lhs);
+    let small = builder.ins().fcmp(FloatCC::LessThan, magnitude, limit);
+
+    let quick = builder.create_block();
+    let slow = builder.create_block();
+    let join = builder.create_block();
+    builder.append_block_param(join, types::F64);
+    builder.ins().brif(small, quick, &[], slow, &[]);
+
+    builder.switch_to_block(quick);
+    let divisor = builder.ins().f64const(divisor);
+    let quotient = builder.ins().fdiv(lhs, divisor);
+    let whole = builder.ins().trunc(quotient);
+    let product = builder.ins().fmul(whole, divisor);
+    let remainder = builder.ins().fsub(lhs, product);
+    // `-0 - -0` is `+0`, but `%` keeps the sign of the dividend, so a zero
+    // remainder is rebuilt as `lhs * 0`, which is `-0` for a negative dividend.
+    let zero = builder.ins().f64const(0.0);
+    let is_zero = builder.ins().fcmp(FloatCC::Equal, remainder, zero);
+    let signed_zero = builder.ins().fmul(lhs, zero);
+    let remainder = builder.ins().select(is_zero, signed_zero, remainder);
+    builder.ins().jump(join, &[BlockArg::Value(remainder)]);
+
+    builder.switch_to_block(slow);
+    let remainder = call_fmod(builder, ctx.fmod_ref, lhs, rhs);
+    builder.ins().jump(join, &[BlockArg::Value(remainder)]);
+
+    builder.switch_to_block(join);
+    builder.block_params(join)[0]
+}
+
+/// The 32-bit view of `operand`, folded to a constant when the source wrote a
+/// literal. `13` in `x << 13` is the common case, and `ToInt32` of a known
+/// number needs no run-time conversion at all.
+fn int32_operand(
+    builder: &mut FunctionBuilder,
+    ctx: &CodegenCtx<'_>,
+    operand: Value,
+    literal: Option<f64>,
+) -> Value {
+    match literal {
+        Some(number) => builder
+            .ins()
+            .iconst(types::I32, value::to_int32_const(number)),
+        None => value::to_int32(builder, ctx.fmod_ref, operand, ctx.strings.as_ref()),
+    }
+}
+
 /// Bitwise operators work on `ToInt32`/`ToUint32` views of the operands.
 pub(super) fn compile_bitwise(
     builder: &mut FunctionBuilder,
@@ -437,24 +542,28 @@ pub(super) fn compile_bitwise(
     op: BinaryOperator,
     lhs: Value,
     rhs: Value,
+    lhs_literal: Option<f64>,
+    rhs_literal: Option<f64>,
 ) -> Value {
-    let lhs = value::to_int32(builder, ctx.fmod_ref, lhs, ctx.strings.as_ref());
-    let rhs = value::to_int32(builder, ctx.fmod_ref, rhs, ctx.strings.as_ref());
+    let lhs = int32_operand(builder, ctx, lhs, lhs_literal);
+    let rhs = int32_operand(builder, ctx, rhs, rhs_literal);
+
+    // The shift count is `ToUint32(rhs) & 31`, so a literal count folds to the
+    // handful of bits the shift actually uses.
+    let shift = match rhs_literal {
+        Some(number) => builder
+            .ins()
+            .iconst(types::I32, value::to_int32_const(number) & 31),
+        None => builder.ins().band_imm(rhs, 31),
+    };
 
     let result = match op {
         BinaryOperator::BitwiseAnd => builder.ins().band(lhs, rhs),
         BinaryOperator::BitwiseOR => builder.ins().bor(lhs, rhs),
         BinaryOperator::BitwiseXOR => builder.ins().bxor(lhs, rhs),
-        BinaryOperator::ShiftLeft => {
-            let shift = builder.ins().band_imm(rhs, 31);
-            builder.ins().ishl(lhs, shift)
-        }
-        BinaryOperator::ShiftRight => {
-            let shift = builder.ins().band_imm(rhs, 31);
-            builder.ins().sshr(lhs, shift)
-        }
+        BinaryOperator::ShiftLeft => builder.ins().ishl(lhs, shift),
+        BinaryOperator::ShiftRight => builder.ins().sshr(lhs, shift),
         BinaryOperator::ShiftRightZeroFill => {
-            let shift = builder.ins().band_imm(rhs, 31);
             let shifted = builder.ins().ushr(lhs, shift);
             return value::from_uint32(builder, shifted);
         }
@@ -836,11 +945,22 @@ fn compile_member_assign<'a>(
             binary,
             old,
             rhs,
-            false,
-            expr_is_number(ctx, &assign.right),
+            Operands::new(
+                false,
+                expr_is_number(ctx, &assign.right),
+                number_literal(&assign.right),
+            ),
         )?
     } else {
-        compile_bitwise(builder, ctx, binary, old, rhs)
+        compile_bitwise(
+            builder,
+            ctx,
+            binary,
+            old,
+            rhs,
+            None,
+            number_literal(&assign.right),
+        )
     };
     set_member(builder, ctx, object, key, value)
 }
@@ -934,11 +1054,22 @@ fn compile_variable_assign<'a>(
             binary,
             old,
             rhs,
-            binding_is_number(ctx, name),
-            expr_is_number(ctx, &assign.right),
+            Operands::new(
+                binding_is_number(ctx, name),
+                expr_is_number(ctx, &assign.right),
+                number_literal(&assign.right),
+            ),
         )?
     } else {
-        compile_bitwise(builder, ctx, binary, old, rhs)
+        compile_bitwise(
+            builder,
+            ctx,
+            binary,
+            old,
+            rhs,
+            None,
+            number_literal(&assign.right),
+        )
     };
     store_place(builder, place, value);
     Ok(value)

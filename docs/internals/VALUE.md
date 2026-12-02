@@ -602,6 +602,9 @@ booleans, `null` or `undefined`. The only engine-managed allocations are:
 - environment records (`8 + 8 * slots` bytes),
 - argument blocks (264 bytes),
 - string values (the reference-counted `sealion_string` heap, dynamic backend),
+  including rope nodes: a `+` whose result is longer than 64 units keeps its two
+  operands apart and flattens on the first character read, so `s = s + piece` in
+  a loop stays linear instead of copying the accumulator on every append,
 - objects (a boxed, insertion-ordered own-property table, dynamic backend).
 
 The first three are allocated with `calloc`; strings and objects come from the

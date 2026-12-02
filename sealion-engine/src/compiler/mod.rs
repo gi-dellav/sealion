@@ -157,6 +157,7 @@ fn array_ops(refs: &HashMap<&'static str, FuncRef>) -> Option<value::ArrayOps> {
 fn object_ops(refs: &HashMap<&'static str, FuncRef>) -> Option<value::ObjectOps> {
     Some(value::ObjectOps {
         new: *refs.get("sealion_object_new")?,
+        literal: *refs.get("sealion_object_literal")?,
         get: *refs.get("sealion_object_get")?,
         set: *refs.get("sealion_object_set")?,
         get_cached: *refs.get("sealion_object_get_cached")?,

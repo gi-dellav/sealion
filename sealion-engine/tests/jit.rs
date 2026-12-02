@@ -2197,3 +2197,132 @@ fn function_call_apply_and_bind() {
         1
     );
 }
+
+#[test]
+fn numeric_element_access_matches_the_string_key() {
+    // `a[i]` and `a["i"]` name the same element, and only canonical indices are
+    // elements: a fraction, a negative number and `2**32 - 1` are properties.
+    assert_eq!(run("var a = [1, 2, 3]; a[1];"), 2);
+    assert_eq!(run("var a = [1, 2, 3]; a['1'];"), 2);
+    assert_eq!(run("var a = [1]; a[0] = 7; a[0];"), 7);
+    assert_eq!(run("var a = [1]; a[4] = 5; a.length;"), 5);
+    assert_eq!(run("var a = [1, 2, 3]; a[1.5] === undefined ? 1 : 0;"), 1);
+    assert_eq!(run("var a = [1, 2, 3]; a[-1] === undefined ? 1 : 0;"), 1);
+    assert_eq!(
+        run("var a = [1, 2, 3]; a[4294967295] === undefined ? 1 : 0;"),
+        1
+    );
+    // A numeric key on an object that is not an array is still a named property.
+    assert_eq!(run("var o = {}; o[1] = 4; o['1'];"), 4);
+    // Reading past the end falls back to the prototype chain.
+    assert_eq!(run("var a = []; a[0] === undefined ? 1 : 0;"), 1);
+}
+
+#[test]
+fn string_length_reads_the_cached_length() {
+    assert_eq!(run("'abcdefgh'.length;"), 8);
+    assert_eq!(run("''.length;"), 0);
+    assert_eq!(run("var s = 'ab'; s = s + s + s; s.length;"), 6);
+    assert_eq!(
+        run("var s = ''; for (var i = 0; i < 100; i = i + 1) { s = s + 'ab'; } s.length;"),
+        200
+    );
+    assert_eq!(
+        run("var s = ''; for (var i = 0; i < 100; i = i + 1) { s = s + 'ab'; } s.charCodeAt(199);"),
+        98
+    );
+    // A named read of `length` on a non-string is still an ordinary property.
+    assert_eq!(run("var o = {length: 3}; o.length;"), 3);
+}
+
+#[test]
+fn long_concatenation_keeps_its_units_in_order() {
+    // A rope flattens left to right, so the result must read back exactly as the
+    // pieces were appended, including when the parts are not Latin1.
+    assert_eq!(
+        run("var s = ''; for (var i = 0; i < 50; i = i + 1) { s = s + i; } s.length;"),
+        90
+    );
+    assert_eq!(
+        run("var s = ''; for (var i = 0; i < 50; i = i + 1) { s = s + i; } s.indexOf('123') ;"),
+        1
+    );
+    assert_eq!(
+        run(
+            "var s = '\u{4e16}'; for (var i = 0; i < 40; i = i + 1) { s = s + '\u{754c}'; } s.length;"
+        ),
+        41
+    );
+    assert_eq!(
+        run("var s = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; s = s + s; s.length;"),
+        76
+    );
+}
+
+#[test]
+fn object_literals_keep_insertion_order_and_duplicate_keys() {
+    assert_eq!(run("var o = {a: 1, b: 2, c: 3}; o.a + o.b + o.c;"), 6);
+    assert_eq!(
+        run("var o = {b: 1, a: 2}; Object.keys(o).join('') === 'ba' ? 1 : 0;"),
+        1
+    );
+    // A repeated name shares one slot, holding the last value.
+    assert_eq!(run("var o = {a: 1, a: 2}; o.a;"), 2);
+    assert_eq!(run("var o = {a: 1, a: 2}; Object.keys(o).length;"), 1);
+    // The literal still inherits from `Object.prototype`.
+    assert_eq!(run("var o = {a: 1}; o.hasOwnProperty('a') ? 1 : 0;"), 1);
+    // Two literals with the same names share a shape, so a site that alternates
+    // between them keeps its fast path.
+    assert_eq!(
+        run(
+            "function f(n) { var acc = 0; for (var i = 0; i < n; i = i + 1) { acc = acc + {a: i, b: 1}.a; } return acc; } f(100);"
+        ),
+        4950
+    );
+}
+
+#[test]
+fn remainder_keeps_javascript_semantics() {
+    assert_eq!(run("7 % 3;"), 1);
+    assert_eq!(run("-7 % 3;"), -1);
+    assert_eq!(run("7 % -3;"), 1);
+    assert_eq!(run("7.5 % 2;"), 1);
+    assert_eq!(run("0 % 5;"), 0);
+    // The result keeps the sign of the dividend, including the zero case.
+    assert_eq!(run("1 / (-0 % 5) < 0 ? 1 : 0;"), 1);
+    assert_eq!(run("1 / (-4 % 2) < 0 ? 1 : 0;"), 1);
+    assert_eq!(run("1 / (4 % 2) < 0 ? 0 : 1;"), 1);
+    // A non-integral divisor and an out-of-range dividend fall back to `fmod`.
+    assert_eq!(run("7 % 2.5;"), 2);
+    assert_eq!(run("(2147483648 % 3) === 2 ? 1 : 0;"), 1);
+    assert_eq!(run("(NaN % 2) !== (NaN % 2) ? 1 : 0;"), 1);
+    assert_eq!(run("(Infinity % 2) !== (Infinity % 2) ? 1 : 0;"), 1);
+    assert_eq!(
+        run(
+            "var x = 2463534242; var acc = 0; for (var i = 0; i < 100; i = i + 1) { acc = (acc + x) % 65536; } acc;"
+        ),
+        61256
+    );
+}
+
+#[test]
+fn bitwise_operators_convert_their_operands() {
+    assert_eq!(run("(13 << 2);"), 52);
+    assert_eq!(run("(1 << 31) === -2147483648 ? 1 : 0;"), 1);
+    assert_eq!(run("(-1 >>> 0) === 4294967295 ? 1 : 0;"), 1);
+    assert_eq!(run("(5 & 3) + (5 | 3) + (5 ^ 3);"), 1 + 7 + 6);
+    // A shift count is taken modulo 32, including from a literal.
+    assert_eq!(run("(1 << 33);"), 2);
+    assert_eq!(run("(1 << -1);"), -2147483648);
+    // Bitwise not and compound forms.
+    assert_eq!(run("~5;"), -6);
+    assert_eq!(run("var x = 6; x &= 3; x;"), 2);
+    assert_eq!(run("var x = 6; x |= 1; x;"), 7);
+    assert_eq!(run("var x = 6; x ^= 3; x;"), 5);
+    assert_eq!(run("var x = 1; x <<= 4; x;"), 16);
+    // Out-of-range and fractional operands keep `ToInt32` semantics.
+    assert_eq!(run("(4294967297 | 0);"), 1);
+    assert_eq!(run("(1.9 | 0);"), 1);
+    assert_eq!(run("(NaN | 0);"), 0);
+    assert_eq!(run("(Infinity | 0);"), 0);
+}
