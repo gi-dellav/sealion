@@ -25,7 +25,7 @@ now_ns() {
 
 echo "compiling C with $CC_BIN"
 c_compile_start=$(now_ns)
-"$CC_BIN" -O3 -fno-pic -no-pie -o "$BUILD/loopmath_c" "$DIR/loopmath.c" -lm || exit 1
+"$CC_BIN" -O2 -fno-pic -no-pie -o "$BUILD/loopmath_c" "$DIR/loopmath.c" -lm || exit 1
 c_compile_end=$(now_ns)
 
 echo "compiling with sealionjs (AOT)"

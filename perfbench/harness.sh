@@ -51,7 +51,7 @@ echo "== $ITEM"
 
 echo "compiling C with $CC_BIN"
 c_compile_start=$(now_ns)
-"$CC_BIN" -O3 -fno-pic -no-pie -o "$BUILD/${ITEM}_c" "$CSRC" -lm || exit 1
+"$CC_BIN" -O2 -fno-pic -no-pie -o "$BUILD/${ITEM}_c" "$CSRC" -lm || exit 1
 c_compile_end=$(now_ns)
 
 aot_ok=0
@@ -124,6 +124,7 @@ run_node_js() {
 }
 
 declare -A TOTALS
+declare -A COUNTS
 
 time_cmd() {
     local name=$1
@@ -143,6 +144,7 @@ time_cmd() {
         fi
     done
     TOTALS[$name]=$total
+    COUNTS[$name]=$runs
     awk -v name="$name" -v total="$total" -v worst="$worst" -v runs="$runs" 'BEGIN {
         printf "%-16s %10.1f ms/run  worst %10.1f ms  (%d runs)\n", name, total / runs / 1000000, worst / 1000000, runs
     }'
@@ -218,14 +220,16 @@ if [ "$have_python" -eq 1 ]; then
 fi
 
 c_total=${TOTALS[C]:-0}
-if [ "$c_total" -gt 0 ]; then
+c_runs=${COUNTS[C]:-0}
+if [ "$c_total" -gt 0 ] && [ "$c_runs" -gt 0 ]; then
     echo
-    echo "relative to C"
+    echo "relative to C (per-run means)"
     for name in "C" "Sealion AOT" "Sealion JIT" "NodeJS" "Python"; do
         total=${TOTALS[$name]:-}
-        [ -n "$total" ] || continue
-        awk -v name="$name" -v total="$total" -v c_total="$c_total" 'BEGIN {
-            printf "%-16s %6.2fx\n", name, total / c_total
+        runs=${COUNTS[$name]:-0}
+        [ -n "$total" ] && [ "$runs" -gt 0 ] || continue
+        awk -v name="$name" -v total="$total" -v runs="$runs" -v c_total="$c_total" -v c_runs="$c_runs" 'BEGIN {
+            printf "%-16s %6.2fx\n", name, (total / runs) / (c_total / c_runs)
         }'
     done
 fi
