@@ -302,6 +302,23 @@ impl Builtins {
                 let id = module.declare_function(name, Linkage::Import, &nullary_sig)?;
                 funcs.insert(name, id);
             }
+
+            // CommonJS `require`: the specifier, the calling module's
+            // `__dirname`, and the address of its exception slot.
+            let require_sig = make_f64_pair_i64_to_f64_signature(module);
+            let require_id =
+                module.declare_function("sealion_require", Linkage::Import, &require_sig)?;
+            funcs.insert("sealion_require", require_id);
+            let module_object_id =
+                module.declare_function("sealion_module_object", Linkage::Import, &unary_sig)?;
+            funcs.insert("sealion_module_object", module_object_id);
+            let report_sig = make_f64_void_signature(module);
+            let report_id = module.declare_function(
+                "sealion_report_exception",
+                Linkage::Import,
+                &report_sig,
+            )?;
+            funcs.insert("sealion_report_exception", report_id);
             let parse_id =
                 module.declare_function("sealion_date_parse", Linkage::Import, &unary_sig)?;
             funcs.insert("sealion_date_parse", parse_id);
@@ -339,9 +356,11 @@ impl Builtins {
         }
     }
 
-    /// A free global function such as `isNaN` or `Boolean`.
+    /// A free global function such as `isNaN`, `Boolean` or `require`.
     pub fn global_function(&self, name: &str) -> Option<&'static str> {
         match name {
+            "require" => Some("require"),
+            "__sealion_module" => Some("__sealion_module"),
             "isNaN" => Some("isNaN"),
             "isFinite" => Some("isFinite"),
             "Boolean" => Some("Boolean"),
@@ -522,6 +541,13 @@ fn make_f64_binary_to_i32_signature(module: &mut ObjectModule) -> Signature {
     sig.params.push(AbiParam::new(types::F64));
     sig.params.push(AbiParam::new(types::F64));
     sig.returns.push(AbiParam::new(types::I32));
+    sig
+}
+
+/// `f64 -> ()`, for a host helper called for its effect.
+fn make_f64_void_signature(module: &mut ObjectModule) -> Signature {
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(types::F64));
     sig
 }
 

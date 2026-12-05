@@ -83,6 +83,9 @@ pub(super) fn compile_builtin_call<'a>(
     args: &'a [Argument<'a>],
     construct: bool,
 ) -> Result<Value, Error> {
+    if let BuiltinCallee::Global("require") = callee {
+        return compile_require_call(builder, ctx, flow, args);
+    }
     let (namespace, name) = match callee {
         BuiltinCallee::Global(name) => (None, name),
         BuiltinCallee::Member(namespace, name) => {
@@ -115,6 +118,51 @@ pub(super) fn compile_builtin_call<'a>(
         ctx.strings.as_ref(),
         construct,
     )
+}
+
+/// Compiles `require(specifier)`.
+///
+/// The call passes the specifier, the calling module's `__dirname` (a `var` the
+/// module prologue declares, `undefined` outside a module) and the address of
+/// the module's exception slot, so a failed lookup raises an ordinary JavaScript
+/// exception the program can catch.
+fn compile_require_call<'a>(
+    builder: &mut FunctionBuilder,
+    ctx: &CodegenCtx<'a>,
+    flow: &mut Flow<'a>,
+    args: &'a [Argument<'a>],
+) -> Result<Value, Error> {
+    if ctx.objects.is_none() {
+        return Err(Error::Unsupported(
+            "require requires the dynamic runtime".to_string(),
+        ));
+    }
+    let func_ref = *ctx
+        .builtin_refs
+        .get("sealion_require")
+        .ok_or_else(|| Error::Unsupported("require requires the dynamic runtime".to_string()))?;
+    let specifier = match args.first() {
+        Some(argument) => match argument.as_expression() {
+            Some(expression) => compile_expr(builder, ctx, flow, expression)?,
+            None => {
+                return Err(Error::Unsupported(
+                    "spread arguments are not supported".to_string(),
+                ));
+            }
+        },
+        None => value::undefined(builder),
+    };
+    let dir = if resolve_binding(ctx.program, ctx.scope, "__dirname").is_some() {
+        load_var(builder, ctx, "__dirname")?
+    } else {
+        value::undefined(builder)
+    };
+    let call = builder
+        .ins()
+        .call(func_ref, &[specifier, dir, ctx.exception]);
+    let exports = builder.inst_results(call)[0];
+    emit_exception_check(builder, ctx, flow)?;
+    Ok(exports)
 }
 
 /// Recognises a call to a builtin member or a free global builtin.

@@ -532,6 +532,14 @@ pub fn compile_main(
     builder.ins().brif(pending, failed, &[], ok, &[]);
 
     builder.switch_to_block(failed);
+    // Report the uncaught value before clearing the slot: the dynamic runtime
+    // otherwise exits silently.
+    if let Some(&report) = builtin_refs.get("sealion_report_exception") {
+        let value = builder
+            .ins()
+            .load(types::F64, MemFlags::new(), exception, 8i32);
+        builder.ins().call(report, &[value]);
+    }
     builder.ins().store(MemFlags::new(), zero, exception, 0i32);
     let failure = builder.ins().iconst(types::I32, 1);
     builder.ins().return_(&[failure]);

@@ -84,7 +84,7 @@
 ### 0.9.0
 
 - [ ] `import` and `export` modules
-- [ ] CommonJS modules via `require`
+- [x] CommonJS modules via `require` (see `docs/internals/REQUIRE.md`)
 
 ### 0.10.0
 

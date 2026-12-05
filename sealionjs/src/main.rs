@@ -173,7 +173,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     #[cfg(feature = "jit")]
     if let Some(artifact_path) = &cli.artifact {
         let bytes = engine
-            .precompile_module_with_options(&source, &options)
+            .precompile_module_with_options(&module_source(&source, input), &options)
             .map_err(|e| format!("failed to precompile {}: {e}", input.display()))?;
         fs::write(artifact_path, bytes)
             .map_err(|e| format!("failed to write {}: {e}", artifact_path.display()))?;
@@ -213,7 +213,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         let cache = if cli.no_cache {
             None
         } else {
-            artifact_cache_path(&engine, &source, &options)
+            artifact_cache_path(&engine, input, &source, &options)
         };
         if let Some(path) = &cache
             && let Some(module) = load_cached_artifact(&engine, path)
@@ -221,7 +221,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             return Ok(ExitCode::from((module.run() & 0xff) as u8));
         }
         let program = engine
-            .compile_jit_with_options(&source, &options)
+            .compile_jit_with_options(&module_source(&source, input), &options)
             .map_err(|e| format!("failed to compile {}: {e}", input.display()))?;
         if let Some(path) = &cache
             && let Ok(bytes) = program.serialize()
@@ -277,8 +277,16 @@ fn warn_ignored_jit_flags(cli: &Cli) {
 }
 
 #[cfg(feature = "jit")]
-fn artifact_cache_path(engine: &Engine, source: &str, options: &CompileOptions) -> Option<PathBuf> {
+fn artifact_cache_path(
+    engine: &Engine,
+    input: &Path,
+    source: &str,
+    options: &CompileOptions,
+) -> Option<PathBuf> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // The CommonJS wrapper embeds the entry file's directory, so two identical
+    // sources in different directories compile to different programs.
+    sealion_engine::require::canonical_filename(input).hash(&mut hasher);
     source.hash(&mut hasher);
     options.typescript.hash(&mut hasher);
     options.es2026.hash(&mut hasher);
@@ -335,6 +343,23 @@ fn store_cached_artifact(path: &Path, bytes: &[u8]) {
     } else {
         let _ = fs::remove_file(&temp);
     }
+}
+
+/// The entry file as a CommonJS module: the program gets `module`, `exports`,
+/// `require`, `__filename` and `__dirname`, and keeps reporting its last
+/// statement's value as the exit code.
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+fn module_source(source: &str, input: &Path) -> String {
+    // An absolute entry path keeps `__filename`, `module.id` and the resolved
+    // directories independent of the working directory.
+    let path = sealion_engine::require::canonical_filename(input);
+    sealion_engine::require::wrap_script(source, &path)
+}
+
+/// The CommonJS runtime of the JIT only exists on Linux x86-64.
+#[cfg(all(feature = "jit", not(all(target_os = "linux", target_arch = "x86_64"))))]
+fn module_source(source: &str, _input: &Path) -> String {
+    source.to_string()
 }
 
 fn temporary_executable_path() -> PathBuf {

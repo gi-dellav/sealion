@@ -366,6 +366,20 @@ pub fn call(
             let truthy = value::truthy(builder, x, strings);
             value::from_bool(builder, truthy)
         }
+        // Every module body starts with `__sealion_module("<path>")`, which is
+        // how the generated prologue gets hold of its `module` object.
+        "__sealion_module" => {
+            let func_ref = *funcs.get("sealion_module_object").ok_or_else(|| {
+                Error::Unsupported("__sealion_module requires the dynamic runtime".to_string())
+            })?;
+            let filename = argument(builder, args, 0);
+            call_libm(builder, func_ref, &[filename])
+        }
+        "require" => {
+            return Err(Error::Unsupported(
+                "require must be called directly".to_string(),
+            ));
+        }
         "Number" => number_argument(builder, args, 0, known, strings),
         other => {
             let func_ref = *funcs

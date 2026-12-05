@@ -73,6 +73,15 @@
 //!   `var f = s.toUpperCase` works. The AOT emitter still rejects string values
 //!   because it cannot link the host string runtime.
 //!
+//! CommonJS `require` is available in the dynamic runtime: a required `.js` file
+//! is compiled to its own JIT image and run with `module`, `exports`,
+//! `require`, `__filename` and `__dirname` in scope, and a `.json` file becomes
+//! its parsed value. Modules are cached by canonical path, a circular require
+//! returns the partially filled `exports`, and a failed lookup throws a catchable
+//! error object with a `code` (`MODULE_NOT_FOUND`, `MODULE_LOAD_FAILED`,
+//! `MODULE_COMPILE_ERROR`, `MODULE_EXECUTION_FAILED`). The specification is in
+//! `docs/internals/REQUIRE.md` and the API in [`require`].
+//!
 //! Blocks are real lexical scopes: `let`/`const` shadow their enclosing scope
 //! and disappear at the closing brace, while `var` and function declarations
 //! hoist to the enclosing function. Scopes that a closure may capture get a
@@ -206,7 +215,7 @@ pub use jit::JitProgram;
 #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
 pub use jit::{
     ARTIFACT_FORMAT_VERSION, BaseFixupRecord, EngineMetadata, FuncKey, FunctionInfo, FunctionLoc,
-    ImportRecord, METADATA_SCHEMA_VERSION, Module, ModuleInfo,
+    ImportRecord, METADATA_SCHEMA_VERSION, Module, ModuleInfo, require,
 };
 
 #[cfg(feature = "jit")]

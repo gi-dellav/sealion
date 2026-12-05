@@ -335,3 +335,199 @@ fn writes_and_runs_precompiled_artifact() {
     let _ = fs::remove_file(&artifact);
     assert_eq!(run.code(), Some(42));
 }
+
+/// A throw-away directory tree holding a small CommonJS project.
+#[cfg(feature = "jit")]
+struct Project {
+    dir: PathBuf,
+}
+
+#[cfg(feature = "jit")]
+impl Project {
+    fn new(name: &str) -> Self {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "sealionjs_cjs_{}_{}_{}",
+            std::process::id(),
+            n,
+            name
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+
+    fn write(&self, name: &str, source: &str) -> PathBuf {
+        let path = self.dir.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, source).unwrap();
+        path
+    }
+}
+
+#[cfg(feature = "jit")]
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn requires_sibling_files_from_the_entry_file() {
+    let project = Project::new("sibling");
+    project.write("lib.js", "exports.twice = function (x) { return x * 2; };");
+    let entry = project.write(
+        "main.js",
+        "var lib = require('./lib');\nconsole.log('value', lib.twice(21));\nlib.twice(21);",
+    );
+    let output = Command::new(bin()).arg(&entry).output().unwrap();
+    assert_eq!(output.status.code(), Some(42));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "value 42\n");
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn requires_json_and_directory_modules() {
+    let project = Project::new("json");
+    project.write("data.json", "{\"answer\": 20}");
+    project.write("lib/index.js", "module.exports = 1;");
+    project.write("pkg/package.json", "{\"main\": \"start\"}");
+    project.write("pkg/start.js", "module.exports = 1;");
+    let entry = project.write(
+        "main.js",
+        "console.log(require('./data.json').answer + require('./lib') + require('./pkg'));",
+    );
+    let output = Command::new(bin()).arg(&entry).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "22\n");
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn an_uncaught_missing_module_fails_with_a_message() {
+    let project = Project::new("missing");
+    let entry = project.write("main.js", "require('./absent');");
+    let output = Command::new(bin()).arg(&entry).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Cannot find module './absent'"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn a_caught_missing_module_keeps_running() {
+    let project = Project::new("caught");
+    let entry = project.write(
+        "main.js",
+        "var code = 'none';\ntry { require('./absent'); } catch (e) { code = e.code; }\n\
+         console.log(code);\ncode === 'MODULE_NOT_FOUND' ? 3 : 0;",
+    );
+    let output = Command::new(bin()).arg(&entry).output().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "MODULE_NOT_FOUND\n"
+    );
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn resolves_requires_relative_to_the_entry_file() {
+    let project = Project::new("entry_dir");
+    project.write("dep.js", "module.exports = __filename;");
+    let entry = project.write(
+        "main.js",
+        "console.log(require('./dep'));\nrequire('./dep') === __dirname + '/dep.js' ? 1 : 0;",
+    );
+    // Run from another working directory: resolution must not depend on it.
+    let output = Command::new(bin())
+        .current_dir(std::env::temp_dir())
+        .arg(&entry)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        entry.with_file_name("dep.js").display().to_string()
+    );
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn runs_a_module_entry_from_a_precompiled_artifact() {
+    let project = Project::new("artifact");
+    project.write("dep.js", "module.exports = 21;");
+    let entry = project.write("main.js", "require('./dep') * 2;");
+    let artifact = project.write("main.art", "");
+    let status = Command::new(bin())
+        .arg("--artifact")
+        .arg(&artifact)
+        .arg(&entry)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let run = Command::new(bin())
+        .arg("--run-artifact")
+        .arg(&artifact)
+        .status()
+        .unwrap();
+    assert_eq!(run.code(), Some(42));
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn a_shebang_entry_requires_its_dependencies() {
+    let project = Project::new("shebang");
+    project.write("dep.js", "module.exports = 7;");
+    let entry = project.write("main.js", "#!/usr/bin/env sealionjs\nrequire('./dep');");
+    let status = Command::new(bin()).arg(&entry).status().unwrap();
+    assert_eq!(status.code(), Some(7));
+}
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_aot_backend_rejects_require() {
+    let project = Project::new("aot");
+    project.write("dep.js", "module.exports = 1;");
+    let entry = project.write("main.js", "require('./dep');");
+    let output = Command::new(bin())
+        .arg("--output")
+        .arg(project.dir.join("program"))
+        .arg(&entry)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("dynamic runtime"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn reuses_the_artifact_cache_for_module_entries() {
+    let project = Project::new("cache");
+    project.write("dep.js", "module.exports = 21;");
+    let entry = project.write("main.js", "require('./dep') * 2;");
+    let cache = project.dir.join("cache");
+    for run in 0..2 {
+        let output = Command::new(bin())
+            .env("XDG_CACHE_HOME", &cache)
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(42), "run {run}");
+    }
+    let artifacts = fs::read_dir(cache.join("sealion").join("artifacts"))
+        .unwrap()
+        .count();
+    assert_eq!(artifacts, 1);
+}

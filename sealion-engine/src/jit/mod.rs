@@ -31,6 +31,8 @@ mod objects;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod os;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod require;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod strings;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
