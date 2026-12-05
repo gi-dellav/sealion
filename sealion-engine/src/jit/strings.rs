@@ -147,7 +147,10 @@ pub(super) fn to_js_string(value: f64) -> JsString {
         TAG_UNDEFINED => JsString::from("undefined"),
         TAG_NULL => JsString::from("null"),
         TAG_FUNCTION => JsString::from("function"),
+        // Errors print as `name: message`; a `Date` and an array keep their own
+        // forms, and every other object is the generic one.
         TAG_OBJECT => super::dates::date_to_js_string(value)
+            .or_else(|| super::errors::error_to_js_string(value))
             .or_else(|| super::arrays::array_to_js_string(value))
             .unwrap_or_else(|| JsString::from("[object Object]")),
         TAG_BOOLEAN => JsString::from(if value.to_bits() & 1 != 0 {

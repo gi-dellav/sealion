@@ -107,7 +107,7 @@ pub(super) fn compile_chain_static_member<'a>(
     if ctx.objects.is_none() {
         return Ok(value::undefined(builder));
     }
-    object::get_named(builder, ctx, object, access.property.name.as_str())
+    object::get_named(builder, ctx, flow, object, access.property.name.as_str())
 }
 
 pub(super) fn compile_chain_computed_member<'a>(
@@ -129,7 +129,7 @@ pub(super) fn compile_chain_computed_member<'a>(
     if ctx.objects.is_none() {
         return Ok(value::undefined(builder));
     }
-    object::get(builder, ctx, object, key)
+    object::get(builder, ctx, flow, object, key)
 }
 
 /// Evaluates an optional-chain call target, returning the callee and the value
@@ -155,7 +155,8 @@ fn compile_chain_callee<'a>(
             if ctx.objects.is_none() {
                 return Ok((value::undefined(builder), receiver));
             }
-            let callee = object::get_named(builder, ctx, receiver, access.property.name.as_str())?;
+            let callee =
+                object::get_named(builder, ctx, flow, receiver, access.property.name.as_str())?;
             Ok((callee, receiver))
         }
         Expression::ComputedMemberExpression(member) => {
@@ -170,7 +171,7 @@ fn compile_chain_callee<'a>(
             if ctx.objects.is_none() {
                 return Ok((value::undefined(builder), receiver));
             }
-            let callee = object::get(builder, ctx, receiver, key)?;
+            let callee = object::get(builder, ctx, flow, receiver, key)?;
             Ok((callee, receiver))
         }
         _ => {

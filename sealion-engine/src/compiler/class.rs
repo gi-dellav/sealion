@@ -58,7 +58,7 @@ pub(super) fn compile_class<'a>(
     if let Some(expression) = plan.parent {
         parent_value = compile_expr(builder, &inner, flow, expression)?;
         let prototype_key = object::static_key(builder, &inner, "prototype")?;
-        parent_proto = object::get(builder, &inner, parent_value, prototype_key)?;
+        parent_proto = object::get(builder, &inner, flow, parent_value, prototype_key)?;
     }
     store_hidden(builder, &inner, &plan, plan.ctor_slot, parent_value)?;
     store_hidden(builder, &inner, &plan, plan.proto_slot, parent_proto)?;
@@ -69,7 +69,7 @@ pub(super) fn compile_class<'a>(
     }
 
     let prototype_key = object::static_key(builder, &inner, "prototype")?;
-    let prototype = object::get(builder, &inner, constructor, prototype_key)?;
+    let prototype = object::get(builder, &inner, flow, constructor, prototype_key)?;
 
     if plan.parent.is_some() {
         let ops = ops(ctx)?;
@@ -91,7 +91,7 @@ pub(super) fn compile_class<'a>(
             prototype
         };
         let key = object::static_key(builder, &inner, method.name)?;
-        object::set(builder, &inner, target, key, closure)?;
+        object::set(builder, &inner, flow, target, key, closure)?;
     }
 
     Ok(constructor)

@@ -17,55 +17,131 @@ use cranelift_frontend::FunctionBuilder;
 use oxc_ast::ast::{ObjectExpression, ObjectPropertyKind, PropertyKey};
 
 use super::expr::{compile_expr, compile_string_data};
+use super::flow::raise_error;
 use super::{CodegenCtx, Flow};
-use crate::{Error, value};
+use crate::{Error, builtins::raise, value};
 
 fn ops(ctx: &CodegenCtx<'_>) -> Result<value::ObjectOps, Error> {
     ctx.objects
         .ok_or_else(|| Error::Unsupported("object values require the dynamic runtime".to_string()))
 }
 
-/// Reads `object[key]`.
-pub(super) fn get(
+/// Raises a `TypeError` when a property operation targets `null` or
+/// `undefined`, as the specification requires, and continues in a fresh block
+/// when the receiver is something else. `code` is the message code for `null`
+/// and `undefined_code` the one for `undefined`.
+fn check_receiver<'a>(
     builder: &mut FunctionBuilder,
-    ctx: &CodegenCtx<'_>,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
+    object: Value,
+    code: i64,
+    undefined_code: i64,
+) -> Result<(), Error> {
+    if ctx.objects.is_none() {
+        // The static backend has no objects and no error values of its own, so a
+        // property read there stays `undefined` rather than raising.
+        return Ok(());
+    }
+    let nullish = value::is_nullish(builder, object);
+    let raise = builder.create_block();
+    let ok = builder.create_block();
+    builder.ins().brif(nullish, raise, &[], ok, &[]);
+
+    builder.switch_to_block(raise);
+    let undefined = value::is_undefined(builder, object);
+    let undefined_block = builder.create_block();
+    let null_block = builder.create_block();
+    builder
+        .ins()
+        .brif(undefined, undefined_block, &[], null_block, &[]);
+
+    builder.switch_to_block(undefined_block);
+    raise_error(builder, ctx, flow, "TypeError", undefined_code)?;
+    builder.switch_to_block(null_block);
+    raise_error(builder, ctx, flow, "TypeError", code)?;
+
+    builder.switch_to_block(ok);
+    Ok(())
+}
+
+/// Reads `object[key]`.
+pub(super) fn get<'a>(
+    builder: &mut FunctionBuilder,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
     object: Value,
     key: Value,
 ) -> Result<Value, Error> {
+    check_receiver(
+        builder,
+        ctx,
+        flow,
+        object,
+        raise::READ_NULL,
+        raise::READ_UNDEFINED,
+    )?;
     let call = builder.ins().call(ops(ctx)?.get, &[object, key]);
     Ok(builder.inst_results(call)[0])
 }
 
 /// Writes `object[key] = value` and yields `value`.
-pub(super) fn set(
+pub(super) fn set<'a>(
     builder: &mut FunctionBuilder,
-    ctx: &CodegenCtx<'_>,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
     object: Value,
     key: Value,
     value: Value,
 ) -> Result<Value, Error> {
+    check_receiver(
+        builder,
+        ctx,
+        flow,
+        object,
+        raise::SET_NULL,
+        raise::SET_UNDEFINED,
+    )?;
     let call = builder.ins().call(ops(ctx)?.set, &[object, key, value]);
     Ok(builder.inst_results(call)[0])
 }
 
 /// `key in object`.
-pub(super) fn has(
+pub(super) fn has<'a>(
     builder: &mut FunctionBuilder,
-    ctx: &CodegenCtx<'_>,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
     object: Value,
     key: Value,
 ) -> Result<Value, Error> {
+    check_receiver(
+        builder,
+        ctx,
+        flow,
+        object,
+        raise::IN_NULL,
+        raise::IN_UNDEFINED,
+    )?;
     let call = builder.ins().call(ops(ctx)?.has, &[object, key]);
     Ok(builder.inst_results(call)[0])
 }
 
 /// `delete object[key]`.
-pub(super) fn delete(
+pub(super) fn delete<'a>(
     builder: &mut FunctionBuilder,
-    ctx: &CodegenCtx<'_>,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
     object: Value,
     key: Value,
 ) -> Result<Value, Error> {
+    check_receiver(
+        builder,
+        ctx,
+        flow,
+        object,
+        raise::DELETE_NULL,
+        raise::DELETE_UNDEFINED,
+    )?;
     let call = builder.ins().call(ops(ctx)?.delete, &[object, key]);
     Ok(builder.inst_results(call)[0])
 }
@@ -83,17 +159,26 @@ pub(super) fn static_key(
 ///
 /// The fast path is a tag check, a shape comparison and two loads; a miss
 /// calls the host helper with the site's inline cache.
-pub(super) fn get_named(
+pub(super) fn get_named<'a>(
     builder: &mut FunctionBuilder,
-    ctx: &CodegenCtx<'_>,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
     object: Value,
     name: &str,
 ) -> Result<Value, Error> {
     let ops = ops(ctx)?;
     let Some(cache) = ctx.inline_cache(builder) else {
         let key = static_key(builder, ctx, name)?;
-        return get(builder, ctx, object, key);
+        return get(builder, ctx, flow, object, key);
     };
+    check_receiver(
+        builder,
+        ctx,
+        flow,
+        object,
+        raise::READ_NULL,
+        raise::READ_UNDEFINED,
+    )?;
     let probe = builder.create_block();
     let fast = builder.create_block();
     let slow = builder.create_block();
@@ -168,9 +253,10 @@ pub(super) fn get_named(
 }
 
 /// Writes `object.name = value`, where `name` is known at compile time.
-pub(super) fn set_named(
+pub(super) fn set_named<'a>(
     builder: &mut FunctionBuilder,
-    ctx: &CodegenCtx<'_>,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
     object: Value,
     name: &str,
     value: Value,
@@ -178,8 +264,16 @@ pub(super) fn set_named(
     let ops = ops(ctx)?;
     let Some(cache) = ctx.inline_cache(builder) else {
         let key = static_key(builder, ctx, name)?;
-        return set(builder, ctx, object, key, value);
+        return set(builder, ctx, flow, object, key, value);
     };
+    check_receiver(
+        builder,
+        ctx,
+        flow,
+        object,
+        raise::SET_NULL,
+        raise::SET_UNDEFINED,
+    )?;
     let probe = builder.create_block();
     let fast = builder.create_block();
     let slow = builder.create_block();
@@ -301,7 +395,7 @@ pub(super) fn compile_object_literal<'a>(
         }
         let key = literal_key(builder, ctx, flow, &property.key)?;
         let value = compile_expr(builder, ctx, flow, &property.value)?;
-        set(builder, ctx, result, key, value)?;
+        set(builder, ctx, flow, result, key, value)?;
     }
 
     Ok(result)

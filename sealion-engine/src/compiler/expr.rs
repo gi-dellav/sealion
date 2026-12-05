@@ -11,7 +11,8 @@ use oxc_ast::ast::{
 use super::array::compile_array_literal;
 use super::call::{
     BuiltinCallee, compile_builtin_call, compile_call, compile_call_value, compile_closure,
-    compile_computed_access, compile_namespace_value, compile_property_access, is_free_global,
+    compile_computed_access, compile_error_constructor, compile_namespace_value,
+    compile_property_access, is_free_global,
 };
 use super::chain::compile_chain;
 use super::class::compile_class;
@@ -164,6 +165,11 @@ pub(super) fn compile_expr<'a>(
                         Error::Unsupported(format!("{name} requires the dynamic runtime"))
                     });
                 }
+                if ctx.builtins.error_kind(name).is_some() {
+                    return compile_error_constructor(builder, ctx, name)?.ok_or_else(|| {
+                        Error::Unsupported(format!("{name} requires the dynamic runtime"))
+                    });
+                }
             }
             load_var(builder, ctx, name)
         }
@@ -261,28 +267,30 @@ fn compile_new<'a>(
         )
     })?;
     let callee = compile_expr(builder, ctx, flow, &new.callee)?;
+
+    let construct = builder.create_block();
+    let raise = builder.create_block();
+    let callable = value::is_function(builder, callee);
+    builder.ins().brif(callable, construct, &[], raise, &[]);
+    builder.switch_to_block(raise);
+    super::flow::raise_error(
+        builder,
+        ctx,
+        flow,
+        "TypeError",
+        crate::builtins::raise::NOT_A_CONSTRUCTOR,
+    )?;
+
+    builder.switch_to_block(construct);
     let prototype_key = object::static_key(builder, ctx, "prototype")?;
-    let prototype = object::get(builder, ctx, callee, prototype_key)?;
+    let prototype = object::get(builder, ctx, flow, callee, prototype_key)?;
     let call = builder.ins().call(ops.new_instance, &[prototype]);
     let pointer = builder.inst_results(call)[0];
     let instance = value::object(builder, pointer);
 
-    let construct = builder.create_block();
-    let done = builder.create_block();
-    builder.append_block_param(done, types::F64);
-    let callable = value::is_function(builder, callee);
-    builder
-        .ins()
-        .brif(callable, construct, &[], done, &[BlockArg::Value(instance)]);
-
-    builder.switch_to_block(construct);
     let result = compile_call_value(builder, ctx, flow, callee, instance, &new.arguments)?;
     let returned_object = value::is_object_like(builder, result);
-    let chosen = builder.ins().select(returned_object, result, instance);
-    builder.ins().jump(done, &[BlockArg::Value(chosen)]);
-
-    builder.switch_to_block(done);
-    Ok(builder.block_params(done)[0])
+    Ok(builder.ins().select(returned_object, result, instance))
 }
 
 pub(super) fn compile_binary<'a>(
@@ -295,7 +303,7 @@ pub(super) fn compile_binary<'a>(
     let rhs = compile_expr(builder, ctx, flow, &binary.right)?;
     let op = binary.operator;
     if op == BinaryOperator::In {
-        return object::has(builder, ctx, rhs, lhs);
+        return object::has(builder, ctx, flow, rhs, lhs);
     }
     if op == BinaryOperator::Instanceof {
         let ops = ctx.objects.ok_or_else(|| {
@@ -798,12 +806,12 @@ pub(super) fn compile_delete<'a>(
         Expression::StaticMemberExpression(access) => {
             let object = compile_expr(builder, ctx, flow, &access.object)?;
             let key = object::static_key(builder, ctx, access.property.name.as_str())?;
-            object::delete(builder, ctx, object, key)
+            object::delete(builder, ctx, flow, object, key)
         }
         Expression::ComputedMemberExpression(member) => {
             let object = compile_expr(builder, ctx, flow, &member.object)?;
             let key = compile_expr(builder, ctx, flow, &member.expression)?;
-            object::delete(builder, ctx, object, key)
+            object::delete(builder, ctx, flow, object, key)
         }
         Expression::PrivateFieldExpression(_) => Err(Error::Unsupported(
             "private members are not supported".to_string(),
@@ -822,28 +830,30 @@ enum MemberKey<'a> {
     Value(Value),
 }
 
-fn get_member(
+fn get_member<'a>(
     builder: &mut FunctionBuilder,
-    ctx: &CodegenCtx<'_>,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
     object: Value,
     key: &MemberKey<'_>,
 ) -> Result<Value, Error> {
     match key {
-        MemberKey::Named(name) => object::get_named(builder, ctx, object, name),
-        MemberKey::Value(key) => object::get(builder, ctx, object, *key),
+        MemberKey::Named(name) => object::get_named(builder, ctx, flow, object, name),
+        MemberKey::Value(key) => object::get(builder, ctx, flow, object, *key),
     }
 }
 
-fn set_member(
+fn set_member<'a>(
     builder: &mut FunctionBuilder,
-    ctx: &CodegenCtx<'_>,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
     object: Value,
     key: &MemberKey<'_>,
     value: Value,
 ) -> Result<Value, Error> {
     match key {
-        MemberKey::Named(name) => object::set_named(builder, ctx, object, name, value),
-        MemberKey::Value(key) => object::set(builder, ctx, object, *key, value),
+        MemberKey::Named(name) => object::set_named(builder, ctx, flow, object, name, value),
+        MemberKey::Value(key) => object::set(builder, ctx, flow, object, *key, value),
     }
 }
 
@@ -895,7 +905,7 @@ fn compile_member_assign<'a>(
     let op = assign.operator;
     if op == AssignmentOperator::Assign {
         let rhs = compile_expr(builder, ctx, flow, &assign.right)?;
-        return set_member(builder, ctx, object, key, rhs);
+        return set_member(builder, ctx, flow, object, key, rhs);
     }
 
     let short_circuit = match op {
@@ -905,7 +915,7 @@ fn compile_member_assign<'a>(
         _ => None,
     };
     if let Some((rhs_when_truthy, use_truthy)) = short_circuit {
-        let old = get_member(builder, ctx, object, key)?;
+        let old = get_member(builder, ctx, flow, object, key)?;
         let cond = if use_truthy {
             value::truthy(builder, old, ctx.strings.as_ref())
         } else {
@@ -924,7 +934,7 @@ fn compile_member_assign<'a>(
 
         builder.switch_to_block(rhs_block);
         let rhs = compile_expr(builder, ctx, flow, &assign.right)?;
-        set_member(builder, ctx, object, key, rhs)?;
+        set_member(builder, ctx, flow, object, key, rhs)?;
         builder.def_var(result_var, rhs);
         builder.ins().jump(join_block, &[]);
 
@@ -933,7 +943,7 @@ fn compile_member_assign<'a>(
     }
 
     // The old value is read before the right-hand side is evaluated.
-    let old = get_member(builder, ctx, object, key)?;
+    let old = get_member(builder, ctx, flow, object, key)?;
     let rhs = compile_expr(builder, ctx, flow, &assign.right)?;
     let binary = op
         .to_binary_operator()
@@ -962,7 +972,7 @@ fn compile_member_assign<'a>(
             number_literal(&assign.right),
         )
     };
-    set_member(builder, ctx, object, key, value)
+    set_member(builder, ctx, flow, object, key, value)
 }
 
 fn compile_variable_assign<'a>(
@@ -1093,14 +1103,14 @@ pub(super) fn compile_update<'a>(
         }
         _ => return compile_variable_update(builder, ctx, update),
     };
-    let old = get_member(builder, ctx, object, &key)?;
+    let old = get_member(builder, ctx, flow, object, &key)?;
     let old = number_value(builder, old, false, ctx.strings.as_ref());
     let one = builder.ins().f64const(1.0);
     let new_value = match update.operator {
         UpdateOperator::Increment => builder.ins().fadd(old, one),
         UpdateOperator::Decrement => builder.ins().fsub(old, one),
     };
-    set_member(builder, ctx, object, &key, new_value)?;
+    set_member(builder, ctx, flow, object, &key, new_value)?;
     Ok(if update.prefix { new_value } else { old })
 }
 

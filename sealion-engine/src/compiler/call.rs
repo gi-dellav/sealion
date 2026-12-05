@@ -48,6 +48,29 @@ pub(super) enum BuiltinCallee {
     Member(builtins::Namespace, &'static str),
 }
 
+/// The native function value a bare `Error`, `TypeError`, ... names, or `None`
+/// for every other name and outside the dynamic runtime. `new Error("x")` and
+/// `Error("x")` therefore both reach the constructor record, and
+/// `e instanceof Error` reads its `prototype` property.
+pub(super) fn compile_error_constructor(
+    builder: &mut FunctionBuilder,
+    ctx: &CodegenCtx<'_>,
+    name: &str,
+) -> Result<Option<Value>, Error> {
+    if ctx.objects.is_none() {
+        return Ok(None);
+    }
+    let Some(kind) = ctx.builtins.error_kind(name) else {
+        return Ok(None);
+    };
+    let Some(&func_ref) = ctx.builtin_refs.get("sealion_error_constructor") else {
+        return Ok(None);
+    };
+    let kind = builder.ins().iconst(types::I64, kind);
+    let call = builder.ins().call(func_ref, &[kind]);
+    Ok(Some(builder.inst_results(call)[0]))
+}
+
 /// The namespace object a bare `Math`, `String` or `Date` names, or `None` for
 /// a namespace that has no object and outside the dynamic runtime.
 pub(super) fn compile_namespace_value(
@@ -190,7 +213,7 @@ pub(super) fn compile_property_access<'a>(
     if super::class::is_super(&access.object) {
         let target = super::class::super_target(builder, ctx)?;
         let key = object::static_key(builder, ctx, access.property.name.as_str())?;
-        return object::get(builder, ctx, target, key);
+        return object::get(builder, ctx, flow, target, key);
     }
     let constant = builtin_member(ctx, access)
         .and_then(|(namespace, name)| ctx.builtins.constant(namespace, name));
@@ -241,7 +264,7 @@ pub(super) fn compile_property_access<'a>(
                 ))
             })?;
             let key = object::static_key(builder, ctx, member)?;
-            return object::get(builder, ctx, object, key);
+            return object::get(builder, ctx, flow, object, key);
         }
         return Err(Error::Unsupported(format!(
             "unsupported builtin member: {}.{}",
@@ -251,10 +274,14 @@ pub(super) fn compile_property_access<'a>(
     }
     let object = compile_expr(builder, ctx, flow, &access.object)?;
     if ctx.objects.is_none() {
-        // Without objects a property read is always `undefined`.
-        return Ok(value::undefined(builder));
+        // The static backend has no error values, so a read the dynamic runtime
+        // guards (a nullish receiver) is out of its reach rather than silently
+        // `undefined`.
+        return Err(Error::Unsupported(
+            "property access requires the dynamic runtime".to_string(),
+        ));
     }
-    object::get_named(builder, ctx, object, access.property.name.as_str())
+    object::get_named(builder, ctx, flow, object, access.property.name.as_str())
 }
 
 /// `object[key]`, where both sides are arbitrary expressions.
@@ -266,7 +293,7 @@ pub(super) fn compile_computed_access<'a>(
 ) -> Result<Value, Error> {
     let object = compile_expr(builder, ctx, flow, &member.object)?;
     let key = compile_expr(builder, ctx, flow, &member.expression)?;
-    object::get(builder, ctx, object, key)
+    object::get(builder, ctx, flow, object, key)
 }
 
 pub(super) fn compile_call<'a>(
@@ -284,6 +311,15 @@ pub(super) fn compile_call<'a>(
             call.arguments.as_slice(),
             false,
         );
+    }
+
+    // The static backend cannot raise `TypeError`, so it refuses a callee the
+    // numeric analysis has already shown to be a number; the JIT then compiles
+    // the program again with the dynamic runtime and raises.
+    if ctx.objects.is_none() && expr_is_number(ctx, &call.callee) {
+        return Err(Error::Unsupported(
+            "calling a number requires the dynamic runtime".to_string(),
+        ));
     }
 
     // A namespace object member the engine does not know stays a compile error,
@@ -339,13 +375,14 @@ pub(super) fn compile_call<'a>(
         }
         Expression::StaticMemberExpression(access) => {
             let receiver = compile_expr(builder, ctx, flow, &access.object)?;
-            let callee = object::get_named(builder, ctx, receiver, access.property.name.as_str())?;
+            let callee =
+                object::get_named(builder, ctx, flow, receiver, access.property.name.as_str())?;
             return compile_call_value(builder, ctx, flow, callee, receiver, &call.arguments);
         }
         Expression::ComputedMemberExpression(member) => {
             let receiver = compile_expr(builder, ctx, flow, &member.object)?;
             let key = compile_expr(builder, ctx, flow, &member.expression)?;
-            let callee = object::get(builder, ctx, receiver, key)?;
+            let callee = object::get(builder, ctx, flow, receiver, key)?;
             return compile_call_value(builder, ctx, flow, callee, receiver, &call.arguments);
         }
         _ => {}
@@ -419,6 +456,44 @@ fn compile_direct_call<'a>(
     Ok(result)
 }
 
+/// Raises a `TypeError` unless `callee` is callable, so that `1()` is a
+/// catchable exception instead of an indirect jump into a number.
+fn check_callable<'a>(
+    builder: &mut FunctionBuilder,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
+    callee: Value,
+) -> Result<(), Error> {
+    if ctx.objects.is_none() {
+        // The static backend has no `TypeError`, so it raises the callee itself
+        // as a primitive exception rather than jumping into a non-executable
+        // address.
+        let callable = value::is_function(builder, callee);
+        let raise = builder.create_block();
+        let ok = builder.create_block();
+        builder.ins().brif(callable, ok, &[], raise, &[]);
+        builder.switch_to_block(raise);
+        super::flow::set_exception(builder, ctx, callee);
+        super::flow::emit_pending_exception(builder, ctx, flow)?;
+        builder.switch_to_block(ok);
+        return Ok(());
+    }
+    let callable = value::is_function(builder, callee);
+    let raise = builder.create_block();
+    let ok = builder.create_block();
+    builder.ins().brif(callable, ok, &[], raise, &[]);
+    builder.switch_to_block(raise);
+    super::flow::raise_error(
+        builder,
+        ctx,
+        flow,
+        "TypeError",
+        builtins::raise::NOT_A_FUNCTION,
+    )?;
+    builder.switch_to_block(ok);
+    Ok(())
+}
+
 pub(super) fn compile_call_value<'a>(
     builder: &mut FunctionBuilder,
     ctx: &CodegenCtx<'a>,
@@ -427,6 +502,10 @@ pub(super) fn compile_call_value<'a>(
     this: Value,
     args: &'a [Argument<'a>],
 ) -> Result<Value, Error> {
+    // The arguments are evaluated before the callee is known to be callable, so
+    // that `f(sideEffect())` runs `sideEffect` before it raises.
+    let args_ptr = compile_args(builder, ctx, flow, args)?;
+    check_callable(builder, ctx, flow, callee)?;
     let callee_ptr = value::payload(builder, callee);
     let code = builder
         .ins()
@@ -434,7 +513,6 @@ pub(super) fn compile_call_value<'a>(
     let captured_env = builder
         .ins()
         .load(types::I64, MemFlags::new(), callee_ptr, 8i32);
-    let args_ptr = compile_args(builder, ctx, flow, args)?;
 
     let call = builder.ins().call_indirect(
         ctx.js_sig_ref,

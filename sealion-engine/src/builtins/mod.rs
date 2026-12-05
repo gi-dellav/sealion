@@ -84,6 +84,61 @@ const DATE_INLINE: &[&str] = &["now", "parse", "UTC", "prototype"];
 /// `console` functions implemented by the dynamic runtime.
 const CONSOLE_INLINE: &[&str] = &["log"];
 
+/// The `Error` family, in the order `jit::errors` keys its prototypes and the
+/// compiler passes a kind to the runtime.
+pub const ERROR_NAMES: [&str; 7] = [
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "EvalError",
+    "URIError",
+];
+
+/// The messages the compiler raises, indexed by the code it emits. The runtime
+/// builds the `TypeError` of `RAISE_MESSAGES[code]`; see `jit::errors`.
+pub mod raise {
+    /// A call whose callee is not a function value.
+    pub const NOT_A_FUNCTION: i64 = 1;
+    /// `null.x` / `null[k]`.
+    pub const READ_NULL: i64 = 2;
+    /// `undefined.x` / `undefined[k]`.
+    pub const READ_UNDEFINED: i64 = 3;
+    /// `null.x = v` / `null[k] = v`.
+    pub const SET_NULL: i64 = 4;
+    /// `undefined.x = v` / `undefined[k] = v`.
+    pub const SET_UNDEFINED: i64 = 5;
+    /// `k in null`.
+    pub const IN_NULL: i64 = 6;
+    /// `k in undefined`.
+    pub const IN_UNDEFINED: i64 = 7;
+    /// `delete null.x`.
+    pub const DELETE_NULL: i64 = 8;
+    /// `delete undefined.x`.
+    pub const DELETE_UNDEFINED: i64 = 9;
+    /// `new` on a value that is not a function.
+    pub const NOT_A_CONSTRUCTOR: i64 = 10;
+}
+
+/// The text of every raise code, so a message can be a single table lookup. Only
+/// the dynamic runtime raises, so the table is not built with the `jit` feature
+/// off.
+#[cfg(feature = "jit")]
+pub const RAISE_MESSAGES: [&str; 11] = [
+    "",
+    "value is not a function",
+    "cannot read properties of null",
+    "cannot read properties of undefined",
+    "cannot set properties of null",
+    "cannot set properties of undefined",
+    "cannot use 'in' on null",
+    "cannot use 'in' on undefined",
+    "cannot delete properties of null",
+    "cannot delete properties of undefined",
+    "value is not a constructor",
+];
+
 pub(crate) const MATH_CONSTANTS: &[(&str, f64)] = &[
     ("PI", std::f64::consts::PI),
     ("E", std::f64::consts::E),
@@ -277,6 +332,19 @@ impl Builtins {
                 funcs.insert(name, id);
             }
 
+            // `Error` constructors and the compiler's own raises.
+            let error_constructor_sig = make_i64_to_f64_signature(module);
+            let constructor_id = module.declare_function(
+                "sealion_error_constructor",
+                Linkage::Import,
+                &error_constructor_sig,
+            )?;
+            funcs.insert("sealion_error_constructor", constructor_id);
+            let error_msg_sig = make_i64_pair_to_f64_signature(module);
+            let error_msg_id =
+                module.declare_function("sealion_error_msg", Linkage::Import, &error_msg_sig)?;
+            funcs.insert("sealion_error_msg", error_msg_id);
+
             for name in [
                 "sealion_math_object",
                 "sealion_string_object",
@@ -386,6 +454,14 @@ impl Builtins {
         name == "undefined"
     }
 
+    /// The runtime kind of an `Error`-family constructor such as `TypeError`.
+    pub fn error_kind(&self, name: &str) -> Option<i64> {
+        ERROR_NAMES
+            .iter()
+            .position(|known| *known == name)
+            .map(|index| index as i64)
+    }
+
     /// The `typeof` result for one of the engine's builtin globals. `Math` and
     /// `console` are plain objects, so every other namespace names a function.
     pub fn typeof_name(&self, name: &str) -> Option<&'static str> {
@@ -394,6 +470,7 @@ impl Builtins {
         } else if self.global_constant(name).is_some() {
             Some("number")
         } else if self.global_function(name).is_some()
+            || self.error_kind(name).is_some()
             || matches!(
                 self.namespace(name),
                 Some(Namespace::Object | Namespace::Date)
@@ -412,6 +489,7 @@ impl Builtins {
         self.namespace(name).is_some()
             || self.global_function(name).is_some()
             || self.global_constant(name).is_some()
+            || self.error_kind(name).is_some()
             || self.is_undefined(name)
     }
 
@@ -491,6 +569,15 @@ fn make_i64_to_f64_signature(module: &mut ObjectModule) -> Signature {
 }
 
 /// `(i64, i64, i64) -> f64`, for the literal-key cache.
+/// `(i64, i64) -> f64`, for the error a raise code names.
+fn make_i64_pair_to_f64_signature(module: &mut ObjectModule) -> Signature {
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::F64));
+    sig
+}
+
 fn make_i64_ternary_to_f64_signature(module: &mut ObjectModule) -> Signature {
     let mut sig = module.make_signature();
     for _ in 0..3 {

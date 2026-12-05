@@ -264,12 +264,19 @@ fn assign_iteration_value<'a>(
         }
         ForStatementLeft::StaticMemberExpression(access) => {
             let object = compile_expr(builder, ctx, flow, &access.object)?;
-            object::set_named(builder, ctx, object, access.property.name.as_str(), value)?;
+            object::set_named(
+                builder,
+                ctx,
+                flow,
+                object,
+                access.property.name.as_str(),
+                value,
+            )?;
         }
         ForStatementLeft::ComputedMemberExpression(member) => {
             let object = compile_expr(builder, ctx, flow, &member.object)?;
             let key = compile_expr(builder, ctx, flow, &member.expression)?;
-            object::set(builder, ctx, object, key, value)?;
+            object::set(builder, ctx, flow, object, key, value)?;
         }
         _ => {
             return Err(Error::Unsupported(

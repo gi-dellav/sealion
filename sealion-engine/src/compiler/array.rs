@@ -43,7 +43,7 @@ pub(super) fn compile_array_literal<'a>(
         let value = compile_expr(builder, ctx, flow, expression)?;
         // A numeric key canonicalises to the same string as `"<index>"`.
         let key = builder.ins().f64const(index as f64);
-        object::set(builder, ctx, result, key, value)?;
+        object::set(builder, ctx, flow, result, key, value)?;
     }
 
     Ok(result)

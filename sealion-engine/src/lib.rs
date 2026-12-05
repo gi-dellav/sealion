@@ -133,6 +133,17 @@
 //! `throw` accepts any current value. An uncaught exception unwinds every
 //! `finally` block and makes the process exit with status `1`.
 //!
+//! The dynamic (JIT) runtime also has `Error`, `TypeError`, `RangeError`,
+//! `SyntaxError`, `ReferenceError`, `EvalError` and `URIError` as first-class
+//! constructor values, and raises `TypeError` itself where the specification
+//! makes an operation abrupt: reading, writing or deleting a property of `null`
+//! or `undefined`, `k in null`, calling a non-function, and `new` on a
+//! non-function. Missing properties still read `undefined` and optional chains
+//! still short-circuit, so nothing else raises. The static backend has no error
+//! values: it rejects those programs with an error that names the dynamic
+//! runtime, and its own raises (a call to a non-callable value) throw the callee
+//! as a primitive. See `docs/internals/TRY_CATCH.md`.
+//!
 //! `const` bindings are immutable: assigning to one (or updating it with
 //! `++`/`--`) is rejected at compile time. `switch` compares with `===`,
 //! evaluates the discriminant once, evaluates case expressions in source order

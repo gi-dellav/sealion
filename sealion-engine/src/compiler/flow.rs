@@ -81,6 +81,30 @@ pub(super) fn set_exception(builder: &mut FunctionBuilder, ctx: &CodegenCtx<'_>,
         .store(MemFlags::new(), value, ctx.exception, 8i32);
 }
 
+/// Raises the `kind` error whose message is `RAISE_MESSAGES[code]`, then
+/// unwinds to the nearest handler exactly as a `throw` statement does.
+pub(super) fn raise_error<'a>(
+    builder: &mut FunctionBuilder,
+    ctx: &CodegenCtx<'a>,
+    flow: &Flow<'a>,
+    kind: &str,
+    code: i64,
+) -> Result<(), Error> {
+    let kind = ctx
+        .builtins
+        .error_kind(kind)
+        .ok_or_else(|| Error::Codegen(format!("unknown error kind: {kind}")))?;
+    let raise = *ctx.builtin_refs.get("sealion_error_msg").ok_or_else(|| {
+        Error::Unsupported("raising an error requires the dynamic runtime".to_string())
+    })?;
+    let kind = builder.ins().iconst(types::I64, kind);
+    let code = builder.ins().iconst(types::I64, code);
+    let call = builder.ins().call(raise, &[kind, code]);
+    let error = builder.inst_results(call)[0];
+    set_exception(builder, ctx, error);
+    emit_pending_exception(builder, ctx, flow)
+}
+
 /// Emits every finalizer between `from_depth` and `target_depth`, then jumps to
 /// `continuation`. Returns false when a finalizer completes abruptly and
 /// therefore overrides the original completion.

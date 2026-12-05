@@ -301,6 +301,12 @@ pub(super) fn new_object() -> *mut JsObject {
     alloc_object(Some(object_prototype()))
 }
 
+/// Allocates an object whose prototype is `prototype`, for a host type that
+/// owns a prototype of its own (`jit::errors`).
+pub(super) fn new_object_with_prototype(prototype: *mut JsObject) -> *mut JsObject {
+    alloc_object(Some(prototype))
+}
+
 pub(super) fn new_array(elements: Vec<f64>) -> *mut JsObject {
     Box::into_raw(Box::new(JsObject {
         shape: empty_shape(),
