@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::Value;
 use cranelift_frontend::FunctionBuilder;
@@ -12,7 +12,7 @@ use super::CodegenCtx;
 use crate::{
     builtins::{self, Builtins},
     plan::{FunctionBodyPlan, Program, ScopeId, node_key, resolve_binding},
-    value,
+    value::{self, IntKind},
 };
 
 pub(super) fn numeric_builtin_call(
@@ -144,6 +144,124 @@ pub(super) fn binding_is_number(ctx: &CodegenCtx<'_>, name: &str) -> bool {
     resolve_binding(ctx.program, ctx.scope, name).is_some_and(|key| ctx.numeric.contains(&key))
 }
 
+/// The [`IntKind`] of `expr`, when it is known to be integral.
+pub(super) fn known_int_kind(
+    program: &Program<'_>,
+    builtins: &Builtins,
+    numeric: &HashSet<(ScopeId, usize)>,
+    ints: &HashMap<(ScopeId, usize), Option<IntKind>>,
+    scope: ScopeId,
+    expr: &Expression<'_>,
+) -> Option<IntKind> {
+    match expr {
+        Expression::NumericLiteral(literal) => value::int_kind_of(literal.value),
+        Expression::ParenthesizedExpression(paren) => {
+            known_int_kind(program, builtins, numeric, ints, scope, &paren.expression)
+        }
+        // `~x` and every bitwise operator but `>>>` produce a `ToInt32` value,
+        // and `>>>` produces a `ToUint32` one, whatever the operands are.
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::BitwiseNot => {
+            Some(IntKind::Signed)
+        }
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::UnaryPlus => {
+            known_number_expr(program, builtins, numeric, scope, &unary.argument).then(|| {
+                known_int_kind(program, builtins, numeric, ints, scope, &unary.argument)
+            })?
+        }
+        Expression::BinaryExpression(binary) if binary.operator.is_bitwise() => {
+            Some(if binary.operator == BinaryOperator::ShiftRightZeroFill {
+                IntKind::Unsigned
+            } else {
+                IntKind::Signed
+            })
+        }
+        Expression::Identifier(id) => resolve_binding(program, scope, id.name.as_str())
+            .and_then(|key| ints.get(&key).copied().flatten()),
+        Expression::ConditionalExpression(conditional) => {
+            let consequent =
+                known_int_kind(program, builtins, numeric, ints, scope, &conditional.consequent)?;
+            let alternate =
+                known_int_kind(program, builtins, numeric, ints, scope, &conditional.alternate)?;
+            (consequent == alternate).then_some(consequent)
+        }
+        Expression::AssignmentExpression(assign) if assign.operator == AssignmentOperator::Assign => {
+            known_int_kind(program, builtins, numeric, ints, scope, &assign.right)
+        }
+        Expression::SequenceExpression(sequence) => sequence
+            .expressions
+            .last()
+            .and_then(|expr| known_int_kind(program, builtins, numeric, ints, scope, expr)),
+        _ => None,
+    }
+}
+
+pub(super) fn expr_int_kind(ctx: &CodegenCtx<'_>, expr: &Expression<'_>) -> Option<IntKind> {
+    known_int_kind(
+        ctx.program,
+        ctx.builtins,
+        ctx.numeric,
+        ctx.ints,
+        ctx.scope,
+        expr,
+    )
+}
+
+pub(super) fn binding_int_kind(ctx: &CodegenCtx<'_>, name: &str) -> Option<IntKind> {
+    resolve_binding(ctx.program, ctx.scope, name).and_then(|key| ctx.ints.get(&key).copied().flatten())
+}
+
+/// One write to a binding: the value it was given, when the write was a plain
+/// assignment, and `None` for a write that keeps the binding numeric without
+/// keeping it integral (`x += 1`, `x++`, a missing initialiser).
+pub(super) struct Write<'a> {
+    scope: ScopeId,
+    key: (ScopeId, usize),
+    value: Option<&'a Expression<'a>>,
+}
+
+/// The integral bindings among `numeric`, the greatest fixed point of "every
+/// write is an integer of this one [`IntKind`]".
+///
+/// The seed is "integral but unknown", which is the top of the lattice: a write
+/// that disagrees with another one, or that is not integral at all, drops the
+/// binding, exactly as [`analyze_numeric_bindings`] drops a binding that stops
+/// being a number.
+pub(super) fn analyze_int_bindings(
+    program: &Program<'_>,
+    builtins: &Builtins,
+    numeric: &HashSet<(ScopeId, usize)>,
+    writes: &[Write<'_>],
+) -> HashMap<(ScopeId, usize), Option<IntKind>> {
+    let mut kinds: HashMap<(ScopeId, usize), Option<IntKind>> =
+        numeric.iter().map(|&key| (key, None)).collect();
+    loop {
+        let mut next: HashMap<(ScopeId, usize), Option<IntKind>> = HashMap::new();
+        for write in writes {
+            let Some(&current) = kinds.get(&write.key) else {
+                // Already dropped; a dropped binding never comes back.
+                continue;
+            };
+            let found = write.value.and_then(|expr| {
+                known_int_kind(program, builtins, numeric, &kinds, write.scope, expr)
+            });
+            let agreed = match (current, found) {
+                (None, kind) => Some(kind),
+                (Some(known), Some(found)) => (known == found).then_some(Some(known)),
+                (Some(_), None) => None,
+            };
+            // A disagreement or a non-integral write drops the binding.
+            if let Some(kind) = agreed {
+                next.insert(write.key, kind);
+            }
+        }
+        // Keys only ever disappear and kinds only ever narrow, so this ends.
+        if next == kinds {
+            return kinds;
+        }
+        kinds = next;
+    }
+}
+
 pub(super) fn number_value(
     builder: &mut FunctionBuilder,
     value: Value,
@@ -179,15 +297,16 @@ pub(super) fn assignment_write_is_numeric(
     }
 }
 
-struct NumericWalker<'a> {
+struct NumericWalker<'a, 'w> {
     program: &'a Program<'a>,
     builtins: &'a Builtins,
-    numeric: &'a HashSet<(ScopeId, usize)>,
-    removed: &'a mut HashSet<(ScopeId, usize)>,
+    numeric: &'w HashSet<(ScopeId, usize)>,
+    removed: &'w mut HashSet<(ScopeId, usize)>,
+    writes: &'w mut Vec<Write<'a>>,
 }
 
-impl<'a> NumericWalker<'a> {
-    fn statements(&mut self, plan_id: usize, scope: ScopeId, list: &[Statement<'a>]) {
+impl<'a> NumericWalker<'a, '_> {
+    fn statements(&mut self, plan_id: usize, scope: ScopeId, list: &'a [Statement<'a>]) {
         for stmt in list {
             self.statement(plan_id, scope, stmt);
         }
@@ -202,7 +321,7 @@ impl<'a> NumericWalker<'a> {
             .unwrap_or(scope)
     }
 
-    fn variable_list(&mut self, scope: ScopeId, decl: &VariableDeclaration<'a>) {
+    fn variable_list(&mut self, scope: ScopeId, decl: &'a VariableDeclaration<'a>) {
         let lexical = decl.kind != VariableDeclarationKind::Var;
         for var in &decl.declarations {
             let init = &var.init;
@@ -218,13 +337,22 @@ impl<'a> NumericWalker<'a> {
                     self.removed.insert(key);
                 }
             }
+            if let BindingPattern::BindingIdentifier(id) = &var.id
+                && let Some(key) = resolve_binding(self.program, scope, id.name.as_str())
+            {
+                self.writes.push(Write {
+                    scope,
+                    key,
+                    value: init.as_ref(),
+                });
+            }
             if let Some(expr) = init {
                 self.expr(scope, expr);
             }
         }
     }
 
-    fn statement(&mut self, plan_id: usize, scope: ScopeId, stmt: &Statement<'a>) {
+    fn statement(&mut self, plan_id: usize, scope: ScopeId, stmt: &'a Statement<'a>) {
         match stmt {
             Statement::BlockStatement(block) => {
                 let inner = self.node_scope(plan_id, scope, node_key(&**block));
@@ -313,7 +441,7 @@ impl<'a> NumericWalker<'a> {
         }
     }
 
-    fn chain_element(&mut self, scope: ScopeId, element: &ChainElement<'a>) {
+    fn chain_element(&mut self, scope: ScopeId, element: &'a ChainElement<'a>) {
         match element {
             ChainElement::CallExpression(call) => {
                 self.expr(scope, &call.callee);
@@ -337,7 +465,7 @@ impl<'a> NumericWalker<'a> {
         }
     }
 
-    fn expr(&mut self, scope: ScopeId, expr: &Expression<'a>) {
+    fn expr(&mut self, scope: ScopeId, expr: &'a Expression<'a>) {
         match expr {
             Expression::ParenthesizedExpression(paren) => {
                 self.expr(scope, &paren.expression);
@@ -367,16 +495,28 @@ impl<'a> NumericWalker<'a> {
                     self.expr(scope, &property.value);
                 }
             }
-            Expression::UpdateExpression(update) => match &update.argument {
-                SimpleAssignmentTarget::StaticMemberExpression(access) => {
-                    self.expr(scope, &access.object);
+            Expression::UpdateExpression(update) => {
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &update.argument
+                    && let Some(key) = resolve_binding(self.program, scope, id.name.as_str())
+                {
+                    // `x++` keeps a binding numeric, but not integral.
+                    self.writes.push(Write {
+                        scope,
+                        key,
+                        value: None,
+                    });
                 }
-                SimpleAssignmentTarget::ComputedMemberExpression(member) => {
-                    self.expr(scope, &member.object);
-                    self.expr(scope, &member.expression);
+                match &update.argument {
+                    SimpleAssignmentTarget::StaticMemberExpression(access) => {
+                        self.expr(scope, &access.object);
+                    }
+                    SimpleAssignmentTarget::ComputedMemberExpression(member) => {
+                        self.expr(scope, &member.object);
+                        self.expr(scope, &member.expression);
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             Expression::AssignmentExpression(assign) => {
                 match &assign.left {
                     AssignmentTarget::StaticMemberExpression(access) => {
@@ -401,6 +541,16 @@ impl<'a> NumericWalker<'a> {
                     )
                 {
                     self.removed.insert(key);
+                }
+                if let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left
+                    && let Some(key) = resolve_binding(self.program, scope, id.name.as_str())
+                {
+                    self.writes.push(Write {
+                        scope,
+                        key,
+                        value: (assign.operator == AssignmentOperator::Assign)
+                            .then_some(&assign.right),
+                    });
                 }
                 self.expr(scope, &assign.right);
             }
@@ -439,7 +589,7 @@ impl<'a> NumericWalker<'a> {
 pub(super) fn analyze_numeric_bindings<'a>(
     program: &'a Program<'a>,
     builtins: &'a Builtins,
-) -> HashSet<(ScopeId, usize)> {
+) -> (HashSet<(ScopeId, usize)>, Vec<Write<'a>>) {
     let mut numeric = HashSet::new();
     for (index, scope) in program.scopes.iter().enumerate() {
         for &slot in &scope.tdz {
@@ -457,14 +607,17 @@ pub(super) fn analyze_numeric_bindings<'a>(
         }
     }
 
+    let mut writes = Vec::new();
     loop {
         let mut removed = HashSet::new();
+        writes.clear();
         for plan in &program.functions {
             let mut walker = NumericWalker {
                 program,
                 builtins,
                 numeric: &numeric,
                 removed: &mut removed,
+                writes: &mut writes,
             };
             for param in &plan.params {
                 if let Some(init) = param.init {
@@ -515,5 +668,5 @@ pub(super) fn analyze_numeric_bindings<'a>(
             numeric.remove(&key);
         }
     }
-    numeric
+    (numeric, writes)
 }

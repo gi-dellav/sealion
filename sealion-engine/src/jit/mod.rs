@@ -33,7 +33,7 @@ mod maps;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod math;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod objects;
+pub(crate) mod objects;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod os;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

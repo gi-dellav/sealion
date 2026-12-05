@@ -263,6 +263,12 @@ impl Builtins {
                 &get_cached_sig,
             )?;
             funcs.insert("sealion_object_get_cached", get_cached_id);
+            let get_keyed_id = module.declare_function(
+                "sealion_object_get_keyed",
+                Linkage::Import,
+                &get_cached_sig,
+            )?;
+            funcs.insert("sealion_object_get_keyed", get_keyed_id);
             let set_cached_sig = make_f64_triple_i64_to_f64_signature(module);
             let set_cached_id = module.declare_function(
                 "sealion_object_set_cached",
@@ -270,6 +276,12 @@ impl Builtins {
                 &set_cached_sig,
             )?;
             funcs.insert("sealion_object_set_cached", set_cached_id);
+            let set_keyed_id = module.declare_function(
+                "sealion_object_set_keyed",
+                Linkage::Import,
+                &set_cached_sig,
+            )?;
+            funcs.insert("sealion_object_set_keyed", set_keyed_id);
 
             // `new`, `instanceof` and the `for..in` / `for..of` host helpers.
             let unary_sig = make_f64_unary_signature(module);

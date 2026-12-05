@@ -97,6 +97,10 @@ pub struct ObjectOps {
     /// can answer the next access without a call.
     pub get_cached: FuncRef,
     pub set_cached: FuncRef,
+    /// `get`/`set` for a key computed at run time, with the same inline cache
+    /// plus the key value it answers for.
+    pub get_keyed: FuncRef,
+    pub set_keyed: FuncRef,
     pub has: FuncRef,
     pub delete: FuncRef,
     /// Allocates the receiver of a `new` expression from a prototype value.
@@ -566,6 +570,12 @@ pub fn to_int32(
     strings: Option<&StringOps>,
 ) -> Value {
     let value = to_number(builder, value, strings);
+    to_int32_number(builder, fmod_ref, value)
+}
+
+/// [`to_int32`] of a value the compiler already knows is a number, so that
+/// `ToNumber` costs nothing.
+pub fn to_int32_number(builder: &mut FunctionBuilder, fmod_ref: FuncRef, value: Value) -> Value {
     // Any number in `(-2**31 - 1, 2**31)` truncates to its own `ToInt32`, so the
     // common case is one instruction instead of a `fmod` libm call. Only the
     // out-of-range values (`NaN` takes this branch too, `fcmp` being ordered)
@@ -596,6 +606,44 @@ pub fn to_int32(
 
     builder.switch_to_block(join);
     builder.block_params(join)[0]
+}
+
+/// How a number is known to be integral, which decides how cheaply it converts
+/// to the 32-bit view a bitwise operator works on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IntKind {
+    /// An exact integer in `-2**31 ..= 2**31 - 1`, so `ToInt32` is its own
+    /// truncation and `ToUint32` keeps the same bits.
+    Signed,
+    /// An exact integer in `0 ..= 2**32 - 1`, so `ToInt32` and `ToUint32` are
+    /// both the identity on its bits.
+    Unsigned,
+}
+
+/// The narrowest [`IntKind`] a known number satisfies.
+pub fn int_kind_of(value: f64) -> Option<IntKind> {
+    if !value.is_finite() || value.fract() != 0.0 {
+        return None;
+    }
+    if (-2_147_483_648.0..=2_147_483_647.0).contains(&value) {
+        Some(IntKind::Signed)
+    } else if (0.0..=4_294_967_295.0).contains(&value) {
+        Some(IntKind::Unsigned)
+    } else {
+        None
+    }
+}
+
+/// `ToInt32` of a number the compiler already knows is an integer of `kind`,
+/// which needs neither `ToNumber` nor the out-of-range modulus: the value is
+/// already inside the range the saturating conversion is exact on.
+pub fn to_int32_of(builder: &mut FunctionBuilder, value: Value, kind: IntKind) -> Value {
+    match kind {
+        // `[0, 2**32)` reinterpreted as two's complement, which is exactly the
+        // `ToInt32` of an unsigned integer.
+        IntKind::Unsigned => builder.ins().fcvt_to_uint_sat(types::I32, value),
+        IntKind::Signed => builder.ins().fcvt_to_sint_sat(types::I32, value),
+    }
 }
 
 /// [`to_int32`] of a number the compiler already knows: the same `ToInt32`

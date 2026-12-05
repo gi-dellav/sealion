@@ -5,8 +5,8 @@ use std::{
 };
 
 use cranelift_codegen::ir::{
-    Block, FuncRef, Function, InstBuilder, MemFlags, SigRef, Signature, UserFuncName, Value,
-    condcodes::IntCC, types,
+    Block, BlockArg, FuncRef, Function, InstBuilder, MemFlags, SigRef, Signature, UserFuncName,
+    Value, condcodes::IntCC, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataId, FuncId, Module};
@@ -40,7 +40,7 @@ pub(crate) use signature::*;
 
 use expr::{compile_default, compile_expr, compile_string_data};
 use flow::emit_exception_check;
-use numeric::analyze_numeric_bindings;
+use numeric::{analyze_int_bindings, analyze_numeric_bindings};
 use pattern::bind_pattern;
 use stmt::compile_statements;
 use support::{
@@ -81,6 +81,7 @@ struct CodegenCtx<'a> {
     builtin_refs: &'a HashMap<&'static str, FuncRef>,
     vars: &'a HashMap<(ScopeId, usize), Variable>,
     numeric: &'a HashSet<(ScopeId, usize)>,
+    ints: &'a HashMap<(ScopeId, usize), Option<value::IntKind>>,
     exception: Value,
     strings: Option<value::StringOps>,
     objects: Option<value::ObjectOps>,
@@ -110,6 +111,7 @@ impl<'a> CodegenCtx<'a> {
             builtin_refs: self.builtin_refs,
             vars: self.vars,
             numeric: self.numeric,
+            ints: self.ints,
             exception: self.exception,
             strings: self.strings,
             objects: self.objects,
@@ -123,12 +125,18 @@ impl<'a> CodegenCtx<'a> {
     /// The address of a fresh inline-cache cell, or `None` once the module's
     /// pool is exhausted (the access then stays on the call path).
     fn inline_cache(&self, builder: &mut FunctionBuilder) -> Option<Value> {
+        self.inline_cache_of(builder, 1)
+    }
+
+    /// The address of `cells` fresh inline-cache cells, for a site whose cache
+    /// holds more than the shape and the slot.
+    fn inline_cache_of(&self, builder: &mut FunctionBuilder, cells: usize) -> Option<Value> {
         let (base, next) = self.inline_caches.as_ref()?;
         let index = next.get();
-        if index >= self.inline_cache_slots {
+        if index + cells > self.inline_cache_slots {
             return None;
         }
-        next.set(index + 1);
+        next.set(index + cells);
         Some(
             builder
                 .ins()
@@ -166,6 +174,8 @@ fn object_ops(refs: &HashMap<&'static str, FuncRef>) -> Option<value::ObjectOps>
         set: *refs.get("sealion_object_set")?,
         get_cached: *refs.get("sealion_object_get_cached")?,
         set_cached: *refs.get("sealion_object_set_cached")?,
+        get_keyed: *refs.get("sealion_object_get_keyed")?,
+        set_keyed: *refs.get("sealion_object_set_keyed")?,
         has: *refs.get("sealion_object_has")?,
         delete: *refs.get("sealion_object_delete")?,
         new_instance: *refs.get("sealion_object_new_instance")?,
@@ -256,7 +266,8 @@ pub fn compile_functions<'a>(
     key_ids: &HashMap<String, DataId>,
     dynamic: bool,
 ) -> Result<Vec<IrFunction>, Error> {
-    let numeric = analyze_numeric_bindings(program, builtins);
+    let (numeric, writes) = analyze_numeric_bindings(program, builtins);
+    let ints = analyze_int_bindings(program, builtins, &numeric, &writes);
     let mut raws = Vec::new();
     let next_inline_cache = Rc::new(Cell::new(0));
 
@@ -279,6 +290,11 @@ pub fn compile_functions<'a>(
             let child_ref = module.declare_func_in_func(func_ids[child], &mut func);
             child_refs.insert(child, child_ref);
         }
+        // A recursive call is as direct as any other: the binding still names
+        // this very function, so the site calls it instead of going through the
+        // closure record.
+        let self_ref = module.declare_func_in_func(func_ids[plan.id], &mut func);
+        child_refs.insert(plan.id, self_ref);
 
         let string_data: Vec<(
             String,
@@ -372,6 +388,7 @@ pub fn compile_functions<'a>(
             builtin_refs: &builtin_refs,
             vars: &vars,
             numeric: &numeric,
+            ints: &ints,
             exception,
             strings,
             objects,
@@ -412,18 +429,51 @@ pub fn compile_functions<'a>(
         }
 
         if !plan.is_script {
+            // Every call site passes this many arguments, so none of them can be
+            // `undefined` for a missing one.
+            let complete = program.direct_calls.full.contains(&plan.id);
             let undef = value::undefined(&mut builder);
-            let len = builder
-                .ins()
-                .load(types::I64, MemFlags::new(), args_param, 0i32);
+            let len = (!complete).then(|| {
+                builder
+                    .ins()
+                    .load(types::I64, MemFlags::new(), args_param, 0i32)
+            });
             for (i, param) in plan.params.iter().enumerate() {
                 let idx = builder.ins().iconst(types::I64, i as i64);
-                let present = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
-                let loaded =
-                    builder
-                        .ins()
-                        .load(types::F64, MemFlags::new(), args_param, (8 + 8 * i) as i32);
-                let arg = builder.ins().select(present, loaded, undef);
+                // The block holds one word per argument the caller passed, so a
+                // missing one is not in it: branch before loading rather than
+                // selecting a value from beyond the end.
+                let arg = match len {
+                    Some(len) => {
+                        let present = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                        let given = builder.create_block();
+                        let missing = builder.create_block();
+                        let join = builder.create_block();
+                        builder.append_block_param(join, types::F64);
+                        builder.ins().brif(present, given, &[], missing, &[]);
+
+                        builder.switch_to_block(given);
+                        let loaded = builder.ins().load(
+                            types::F64,
+                            MemFlags::new(),
+                            args_param,
+                            (8 + 8 * i) as i32,
+                        );
+                        builder.ins().jump(join, &[BlockArg::Value(loaded)]);
+
+                        builder.switch_to_block(missing);
+                        builder.ins().jump(join, &[BlockArg::Value(undef)]);
+
+                        builder.switch_to_block(join);
+                        builder.block_params(join)[0]
+                    }
+                    None => builder.ins().load(
+                        types::F64,
+                        MemFlags::new(),
+                        args_param,
+                        (8 + 8 * i) as i32,
+                    ),
+                };
                 let value = match &param.init {
                     Some(init) => compile_default(&mut builder, &ctx, &mut flow, arg, init)?,
                     None => arg,

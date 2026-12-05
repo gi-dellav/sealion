@@ -941,13 +941,96 @@ fn fill_cache(cache: *mut u64, shape: *const Shape, index: usize) {
     }
 }
 
+/// How many keys a computed access site remembers. A key that rotates over a
+/// handful of names -- `o[key[i & 3]]` -- then still hits instead of calling
+/// back here on every access.
+pub(crate) const KEYED_CACHE_WAYS: usize = 4;
+
+/// Bytes per way: the receiver shape, the slot index it gave the key, and the
+/// key itself, padded to two inline-cache cells so a way is cell-aligned.
+pub(crate) const KEYED_CACHE_STRIDE: usize = 32;
+
+/// Bytes a computed access site's cache spans.
+pub(crate) const KEYED_CACHE_BYTES: usize = KEYED_CACHE_WAYS * KEYED_CACHE_STRIDE;
+
+/// The odd multiplier of the computed access site's key hash: the top bits of
+/// `key_bits * KEYED_CACHE_PRIME` pick the way.
+pub(crate) const KEYED_CACHE_PRIME: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The way of a computed access site that `key` maps to. The compiled fast path
+/// computes the same index from the same prime, so a site needs no probe loop:
+/// the one way it looks at either holds the key or it does not.
+fn keyed_way(cache: *mut u64, key: f64) -> *mut u64 {
+    let hash = (key.to_bits().wrapping_mul(KEYED_CACHE_PRIME) >> 62) as usize;
+    unsafe { cache.cast::<u8>().add(hash * KEYED_CACHE_STRIDE).cast() }
+}
+
+/// [`fill_cache`] for a site whose key is only known at run time, into the
+/// entry that key hashes to, together with the key itself so that the compiled
+/// fast path can check it.
+fn fill_keyed_cache(cache: *mut u64, shape: *const Shape, index: usize, key: f64) {
+    let entry = keyed_way(cache, key);
+    fill_cache(entry, shape, index);
+    unsafe { *entry.add(2) = key.to_bits() };
+}
+
+/// `object[key]` for a key computed at run time, on an inline-cache miss.
+///
+/// Unlike [`sealion_object_get_cached`], the compiled fast path also compares
+/// the key, so the cache is only filled when the answer belongs to this exact
+/// key; a different key at the same site misses and comes back here.
+extern "C" fn sealion_object_get_keyed(object: f64, key: f64, cache: *mut u64) -> f64 {
+    if let Some(value) = numeric_element(object, key) {
+        return value;
+    }
+    with_property_key(key, |property| {
+        if let Some(pointer) = object_pointer(object) {
+            let receiver = unsafe { &*pointer };
+            if let Some(index) = slot_index(receiver, property) {
+                fill_keyed_cache(cache, receiver.shape, index, key);
+                return receiver.slots.as_slice()[index];
+            }
+        }
+        get_value(object, property)
+    })
+}
+
+/// `object[key] = value` for a key computed at run time, on an inline-cache
+/// miss. See [`sealion_object_get_keyed`].
+extern "C" fn sealion_object_set_keyed(object: f64, key: f64, value: f64, cache: *mut u64) -> f64 {
+    if set_numeric_element(object, key, value) {
+        return value;
+    }
+    with_property_key(key, |property| {
+        let result = set_value(object, property, value);
+        if let Some(pointer) = object_pointer(object) {
+            let receiver = unsafe { &*pointer };
+            if let Some(index) = slot_index(receiver, property) {
+                fill_keyed_cache(cache, receiver.shape, index, key);
+            }
+        }
+        result
+    })
+}
+
+/// [`fill_cache`] for a method a string receiver resolved: a string has no
+/// shape to guard, so the cache holds the receiver itself and the method record
+/// it gave the name. The same string always resolves a name to the same method,
+/// and a different one compares unequal and falls back to the call path.
+fn fill_string_cache(cache: *mut u64, receiver: f64, method: f64) {
+    unsafe {
+        *cache = receiver.to_bits();
+        *cache.add(1) = method.to_bits();
+    }
+}
+
 /// `object[key]` for a statically named key, on an inline-cache miss.
 ///
 /// The compiled fast path compares the receiver's shape against the one this
 /// left behind and only calls here when they differ. A hit on the receiver's
-/// own slot array fills the cache; anything else (an array element, `length`,
-/// `size`, a method table entry, a prototype hit) leaves it alone, so the site
-/// keeps taking the slow path, which is always correct.
+/// own slot array, or on a string method, fills the cache; anything else (an
+/// array element, `length`, `size`, a prototype hit) leaves it alone, so the
+/// site keeps taking the slow path, which is always correct.
 extern "C" fn sealion_object_get_cached(object: f64, key: f64, cache: *mut u64) -> f64 {
     if let Some(value) = numeric_element(object, key) {
         return value;
@@ -959,6 +1042,9 @@ extern "C" fn sealion_object_get_cached(object: f64, key: f64, cache: *mut u64) 
                 fill_cache(cache, receiver.shape, index);
                 return receiver.slots.as_slice()[index];
             }
+        } else if let Some(method) = super::strings::method_property(object, key) {
+            fill_string_cache(cache, object, method);
+            return method;
         }
         get_value(object, key)
     })
@@ -1177,6 +1263,8 @@ pub(super) fn lookup(name: &str) -> Option<usize> {
         "sealion_object_literal" => sealion_object_literal as *const () as usize,
         "sealion_object_get" => sealion_object_get as *const () as usize,
         "sealion_object_get_cached" => sealion_object_get_cached as *const () as usize,
+        "sealion_object_get_keyed" => sealion_object_get_keyed as *const () as usize,
+        "sealion_object_set_keyed" => sealion_object_set_keyed as *const () as usize,
         "sealion_object_set" => sealion_object_set as *const () as usize,
         "sealion_object_set_cached" => sealion_object_set_cached as *const () as usize,
         "sealion_object_has" => sealion_object_has as *const () as usize,

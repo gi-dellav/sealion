@@ -294,7 +294,7 @@ pub(super) fn compile_computed_access<'a>(
 ) -> Result<Value, Error> {
     let object = compile_expr(builder, ctx, flow, &member.object)?;
     let key = compile_expr(builder, ctx, flow, &member.expression)?;
-    object::get(builder, ctx, flow, object, key)
+    object::get_computed(builder, ctx, flow, object, key)
 }
 
 pub(super) fn compile_call<'a>(
@@ -383,7 +383,7 @@ pub(super) fn compile_call<'a>(
         Expression::ComputedMemberExpression(member) => {
             let receiver = compile_expr(builder, ctx, flow, &member.object)?;
             let key = compile_expr(builder, ctx, flow, &member.expression)?;
-            let callee = object::get(builder, ctx, flow, receiver, key)?;
+            let callee = object::get_computed(builder, ctx, flow, receiver, key)?;
             return compile_call_value(builder, ctx, flow, callee, receiver, &call.arguments);
         }
         _ => {}
@@ -415,7 +415,9 @@ fn compile_args<'a>(
         )));
     }
 
-    let args_size = 8 + 8 * MAX_ARGS as u32;
+    // The callee checks the count before reading an argument, so the block only
+    // has to hold the ones this call passes.
+    let args_size = 8 + 8 * args.len() as u32;
     let args_slot = builder.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
         args_size,

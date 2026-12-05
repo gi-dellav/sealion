@@ -29,6 +29,10 @@ pub struct DirectCallInfo<'a> {
     pub calls: HashMap<usize, Vec<DirectCall<'a>>>,
     /// Plans whose binding is only ever the callee of a direct call.
     pub safe: HashSet<usize>,
+    /// Directly called plans every call site of which passes at least as many
+    /// arguments as the plan has parameters, so the callee needs no
+    /// `undefined`-for-a-missing-argument check.
+    pub full: HashSet<usize>,
 }
 
 pub fn analyze<'a>(program: &Program<'a>) -> (DirectCallInfo<'a>, HashSet<(ScopeId, usize)>) {
@@ -115,11 +119,27 @@ pub fn analyze<'a>(program: &Program<'a>) -> (DirectCallInfo<'a>, HashSet<(Scope
         }
     }
 
+    let mut full = HashSet::new();
+    for &plan in &safe {
+        let Some(sites) = calls.get(&plan) else {
+            continue;
+        };
+        let params = program.function(plan).params.len();
+        let complete = sites.iter().all(|site| {
+            site.args.len() >= params
+                && site.args.iter().all(|arg| arg.as_expression().is_some())
+        });
+        if complete {
+            full.insert(plan);
+        }
+    }
+
     (
         DirectCallInfo {
             bindings,
             calls,
             safe,
+            full,
         },
         no_tdz,
     )

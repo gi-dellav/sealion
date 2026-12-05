@@ -31,6 +31,10 @@ type JsCall = unsafe extern "C" fn(i64, *const u8, f64, f64) -> f64;
 /// Argument blocks hold at most this many values (`compiler::call::MAX_ARGS`).
 const MAX_ARGS: usize = 32;
 
+/// Arguments that still fit the small call block, which covers every callback
+/// and comparator the runtime itself invokes.
+const SMALL_ARGS: usize = 4;
+
 /// `true` when `value` is a function (user closure, native method or bound one).
 pub(super) fn is_function(value: f64) -> bool {
     value.to_bits() >> 48 == TAG_FUNCTION
@@ -196,13 +200,24 @@ fn invoke(target: f64, this: f64, values: &[f64]) -> f64 {
     let Some((code, env)) = code_and_env(target) else {
         return tagged_undefined();
     };
-    let mut block = [0u64; 1 + MAX_ARGS];
+    // The callee checks the count before reading an argument, so the block only
+    // has to hold the values passed. Almost every call is short, and a block
+    // sized to `MAX_ARGS` would be 264 bytes to zero and fill per call.
+    let function: JsCall = unsafe { std::mem::transmute(code) };
+    if values.len() <= SMALL_ARGS {
+        let mut block = [0u64; 1 + SMALL_ARGS];
+        block[0] = values.len() as u64;
+        for (index, value) in values.iter().enumerate() {
+            block[index + 1] = value.to_bits();
+        }
+        return unsafe { function(env, block.as_ptr().cast::<u8>(), target, this) };
+    }
     let count = values.len().min(MAX_ARGS);
+    let mut block = [0u64; 1 + MAX_ARGS];
     block[0] = count as u64;
     for (index, value) in values.iter().take(count).enumerate() {
         block[index + 1] = value.to_bits();
     }
-    let function: JsCall = unsafe { std::mem::transmute(code) };
     unsafe { function(env, block.as_ptr().cast::<u8>(), target, this) }
 }
 

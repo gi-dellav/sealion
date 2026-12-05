@@ -317,6 +317,47 @@ fn drain(env: i64) -> Vec<f64> {
     with_array(env, |elements| elements.clone()).unwrap_or_default()
 }
 
+/// A double that is not one of the NaN-boxed tags, so `ToString` of it cannot
+/// run user code.
+fn is_plain_number(value: f64) -> bool {
+    !(0x7FF9..=0x7FFF).contains(&(value.to_bits() >> 48))
+}
+
+/// `sort`'s default order: the `ToString` of the elements, compared as UTF-16
+/// code units, which is what comparing two strings does.
+///
+/// The keys are built once instead of twice per comparison, which is the
+/// difference between `n` and `n log n` string allocations. That is only
+/// equivalent for values whose `ToString` has no side effects, so anything that
+/// may run user code keeps the one-comparison-at-a-time path.
+fn sort_default(elements: &mut [f64]) {
+    if elements.iter().all(|&value| is_plain_number(value)) {
+        let mut keyed: Vec<(JsString, f64)> = elements
+            .iter()
+            .map(|&value| (to_js_string(value), value))
+            .collect();
+        keyed.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
+        for (slot, (_, value)) in elements.iter_mut().zip(keyed) {
+            *slot = value;
+        }
+        return;
+    }
+    elements.sort_by_key(|&value| to_js_string(value));
+}
+
+/// Orders `elements` the way `Array.prototype.sort` does. A callback may mutate
+/// the array while it runs, so a sort with one works on a copy and stores it
+/// back; the default order runs no user code and sorts in place.
+fn sort_in_place(elements: &mut Vec<f64>, comparator: f64) {
+    if comparator.to_bits() >> 48 != TAG_FUNCTION {
+        sort_default(elements);
+        return;
+    }
+    let mut copy = elements.clone();
+    copy.sort_by(|&lhs, &rhs| compare(comparator, lhs, rhs));
+    *elements = copy;
+}
+
 /// `sort`'s comparison: the callback's sign, else the `ToString` order in
 /// UTF-16 code units, which is what comparing two strings does.
 fn compare(comparator: f64, lhs: f64, rhs: f64) -> Ordering {
@@ -734,9 +775,7 @@ extern "C" fn entries(env: i64, _args: *const u8, _callee: f64, _this: f64) -> f
 
 extern "C" fn sort(env: i64, args: *const u8, _callee: f64, _this: f64) -> f64 {
     let comparator = arg(args, 0);
-    let mut elements = drain(env);
-    elements.sort_by(|&lhs, &rhs| compare(comparator, lhs, rhs));
-    with_array(env, |slot| *slot = elements);
+    with_array(env, |elements| sort_in_place(elements, comparator));
     array_value(env)
 }
 
@@ -749,7 +788,7 @@ extern "C" fn to_reversed(env: i64, _args: *const u8, _callee: f64, _this: f64) 
 extern "C" fn to_sorted(env: i64, args: *const u8, _callee: f64, _this: f64) -> f64 {
     let comparator = arg(args, 0);
     let mut elements = drain(env);
-    elements.sort_by(|&lhs, &rhs| compare(comparator, lhs, rhs));
+    sort_in_place(&mut elements, comparator);
     tagged_object(new_array(elements))
 }
 
