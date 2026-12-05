@@ -42,8 +42,10 @@
 //! `join`, `slice`, `concat`, `indexOf`, `includes`, `reverse`, `forEach`, `map`,
 //! `filter`, `some`, `every`, `find`, `findIndex` and `reduce`). Plain objects
 //! have a prototype chain (`Object.prototype`, `Object.create`, `__proto__`,
-//! `Object.getPrototypeOf`/`setPrototypeOf`, `Object.hasOwn`), but there are no
-//! property descriptors, accessors, spread or garbage collection.
+//! `Object.getPrototypeOf`/`setPrototypeOf`, `Object.hasOwn`), object and array
+//! spread, `Object`/array destructuring, `...rest` parameters, spread calls and
+//! the `arguments` object, plus object-literal and class getters and setters.
+//! There are no property descriptors and no garbage collection.
 //!
 //! - arithmetic `+ - * / % **`, update `++ --`, and the comma operator,
 //! - bitwise `& | ^ ~ << >> >>>`,
@@ -189,8 +191,12 @@
 //!   `Object.getPrototypeOf(B) === A` true.
 //! - `this` is passed through unchanged: sloppy-mode boxing (a `null` or
 //!   `undefined` receiver becoming the global object) is not implemented, and
-//!   there is no `arguments`, `new.target`, `Function` constructor, class field,
-//!   getter, setter or private member.
+//!   there is no `new.target`, `Function` constructor or private member. Class
+//!   fields, static blocks, getters and setters are supported; an instance
+//!   field initialises after `super(...)` and before the constructor body.
+//! - `arguments` is an array-like object of the call's arguments, built once
+//!   per call and only for a function that names it; a rest parameter is a real
+//!   array.
 //! - A function that falls off the end returns `undefined`, so `new` keeps the
 //!   receiver it allocated; only the script and an arrow expression body yield
 //!   their trailing expression value.

@@ -8,6 +8,7 @@ use oxc_ast::ast::{
 
 use super::expr::compile_expr;
 use super::flow::emit_exception_check;
+use super::lists;
 use super::numeric::expr_is_number;
 use super::object;
 use super::support::{load_var, new_closure};
@@ -393,15 +394,21 @@ pub(super) fn compile_call<'a>(
     compile_call_value(builder, ctx, flow, callee, this, &call.arguments)
 }
 
-/// Evaluates call arguments into a stack buffer the callee reads in its
-/// prologue. The callee never retains the pointer, so no heap allocation is
-/// needed.
+/// Evaluates call arguments into the argument block the callee reads in its
+/// prologue: `[count, v0, ...]`.
+///
+/// Without a spread the block is a fixed stack buffer and needs no allocation.
+/// With one its length is only known at run time, so the host builds it through
+/// `compiler::lists`; either way the callee never retains the pointer.
 fn compile_args<'a>(
     builder: &mut FunctionBuilder,
     ctx: &CodegenCtx<'a>,
     flow: &mut Flow<'a>,
     args: &'a [Argument<'a>],
 ) -> Result<Value, Error> {
+    if args.iter().any(|arg| arg.as_expression().is_none()) {
+        return compile_spread_args(builder, ctx, flow, args);
+    }
     if args.len() > MAX_ARGS {
         return Err(Error::Unsupported(format!(
             "calls with more than {MAX_ARGS} arguments are not supported"
@@ -419,11 +426,9 @@ fn compile_args<'a>(
     builder.ins().store(MemFlags::new(), len, args_ptr, 0i32);
 
     for (i, arg) in args.iter().enumerate() {
-        let Some(expr) = arg.as_expression() else {
-            return Err(Error::Unsupported(
-                "spread arguments are not supported".to_string(),
-            ));
-        };
+        let expr = arg
+            .as_expression()
+            .ok_or_else(|| Error::Unsupported("spread arguments are not supported".to_string()))?;
         let value = compile_expr(builder, ctx, flow, expr)?;
         builder
             .ins()
@@ -431,6 +436,33 @@ fn compile_args<'a>(
     }
 
     Ok(args_ptr)
+}
+
+/// Evaluates a call whose arguments contain a spread, in source order, into a
+/// host-built argument block.
+fn compile_spread_args<'a>(
+    builder: &mut FunctionBuilder,
+    ctx: &CodegenCtx<'a>,
+    flow: &mut Flow<'a>,
+    args: &'a [Argument<'a>],
+) -> Result<Value, Error> {
+    let handle = lists::new_list(builder, ctx)?;
+    for arg in args {
+        match arg {
+            Argument::SpreadElement(spread) => {
+                let value = compile_expr(builder, ctx, flow, &spread.argument)?;
+                lists::extend(builder, ctx, handle, value)?;
+            }
+            other => {
+                let expression = other
+                    .as_expression()
+                    .ok_or_else(|| Error::Unsupported("unsupported call argument".to_string()))?;
+                let value = compile_expr(builder, ctx, flow, expression)?;
+                lists::push(builder, ctx, handle, value)?;
+            }
+        }
+    }
+    lists::into_block(builder, ctx, handle)
 }
 
 fn compile_direct_call<'a>(

@@ -1,13 +1,14 @@
 use cranelift_codegen::ir::{Block, InstBuilder, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use oxc_ast::ast::{
-    BindingPattern, DoWhileStatement, Expression, ForInStatement, ForOfStatement, ForStatement,
-    ForStatementInit, ForStatementLeft, LabeledStatement, Statement, SwitchStatement,
-    VariableDeclarationKind, WhileStatement,
+    DoWhileStatement, Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit,
+    ForStatementLeft, LabeledStatement, Statement, SwitchStatement, VariableDeclarationKind,
+    WhileStatement,
 };
 
 use super::expr::compile_expr;
 use super::object;
+use super::pattern::bind_pattern;
 use super::stmt::{compile_condition, compile_statement, compile_statements, compile_var_list};
 use super::support::{copy_env, enter_scope, node_scope, store_var};
 use super::{CodegenCtx, Flow, LoopTarget, StmtOutcome};
@@ -247,12 +248,7 @@ fn assign_iteration_value<'a>(
                 .declarations
                 .first()
                 .ok_or_else(|| Error::Unsupported("empty loop head".to_string()))?;
-            let BindingPattern::BindingIdentifier(id) = &var.id else {
-                return Err(Error::Unsupported(
-                    "destructuring loop targets are not supported".to_string(),
-                ));
-            };
-            store_var(builder, ctx, id.name.as_str(), value)?;
+            bind_pattern(builder, ctx, flow, &var.id, value)?;
         }
         ForStatementLeft::AssignmentTargetIdentifier(id) => {
             if is_const(ctx.program, ctx.scope, id.name.as_str()) {

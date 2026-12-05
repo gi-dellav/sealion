@@ -84,11 +84,63 @@ extern "C" fn sealion_iter_new(target: f64) -> u64 {
     Box::into_raw(Box::new(iterator)) as u64
 }
 
+/// Opens an iteration over `target`.
+fn open(target: f64) -> Iterator {
+    Iterator {
+        target,
+        index: 0,
+        current: tagged_undefined(),
+        kind: kind_of(target),
+    }
+}
+
+/// Every value `target` iterates, in order. Spread and array destructuring
+/// need the whole run at once; a loop uses the handle protocol below instead.
+pub(super) fn collect(target: f64) -> Vec<f64> {
+    let mut iterator = open(target);
+    let mut values = Vec::new();
+    while step(&mut iterator) {
+        values.push(iterator.current);
+    }
+    values
+}
+
+/// The value at `index` steps in, or `undefined` past the end.
+pub(super) fn nth(target: f64, index: usize) -> f64 {
+    let mut iterator = open(target);
+    for _ in 0..=index {
+        if !step(&mut iterator) {
+            return tagged_undefined();
+        }
+    }
+    iterator.current
+}
+
+/// Every value from `start` on, which is what an array destructuring rest
+/// element collects.
+pub(super) fn collect_from(target: f64, start: usize) -> Vec<f64> {
+    let mut iterator = open(target);
+    let mut values = Vec::new();
+    let mut index = 0;
+    while step(&mut iterator) {
+        if index >= start {
+            values.push(iterator.current);
+        }
+        index += 1;
+    }
+    values
+}
+
 extern "C" fn sealion_iter_next(handle: i64) -> f64 {
     let iterator = unsafe { &mut *(handle as usize as *mut Iterator) };
+    tagged_bool(step(iterator))
+}
+
+/// Advances `iterator` once, recording the value it produced.
+fn step(iterator: &mut Iterator) -> bool {
     if iterator.index >= length(iterator) {
         iterator.current = tagged_undefined();
-        return tagged_bool(false);
+        return false;
     }
     match iterator.kind {
         Kind::Array => {
@@ -129,7 +181,7 @@ extern "C" fn sealion_iter_next(handle: i64) -> f64 {
             iterator.index += 1;
         }
     }
-    tagged_bool(true)
+    true
 }
 
 extern "C" fn sealion_iter_value(handle: i64) -> f64 {

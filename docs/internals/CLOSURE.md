@@ -363,8 +363,11 @@ function:
 4. Store the `callee` argument into the self binding, if this is a named function
    expression (`sealion-engine/src/compiler/mod.rs:137`).
 5. Load parameters from the argument block. Missing arguments are `undefined`;
-   default initializers run only when the resulting value is `undefined`
-   (`sealion-engine/src/compiler/mod.rs:137`).
+   default initializers run only when the resulting value is `undefined`, and a
+   destructuring pattern binds the names it names
+   (`sealion-engine/src/compiler/mod.rs:137`). A `...rest` parameter collects
+   the arguments after the declared ones into an array, and `arguments` becomes
+   an array-like object of the whole block.
 6. Create closures for hoisted function declarations and store them in their
    bindings (`sealion-engine/src/compiler/mod.rs:137`).
 7. Compile the body and return its last value, or `undefined` (`sealion-engine/src/compiler/mod.rs:137`).
@@ -602,7 +605,8 @@ For `var f = function g() { ... }`:
   before parameter defaults are evaluated.
 
 Arrow functions use the same lowering without a self binding. They do not have
-their own `this`, `arguments` or `new.target`; those features are not implemented.
+their own `this` or `arguments` — both are lexical — and `new.target` is not
+implemented.
 
 ## 5. End-to-end example
 
@@ -758,8 +762,11 @@ initialised before default parameter expressions, so defaults may reference it.
 
 ### Missing features
 
-The closure model has no `arguments`, `generators`, `async` functions, `eval` or
-`Function` constructor. A function is only callable through the uniform call
+The closure model has no `generators`, `async` functions, `eval` or `Function`
+constructor. `arguments` and a `...rest` parameter are prologue work: the
+argument block the call already passes is copied into an array-like object and
+into an array (`compiler::lists`, `jit::lists`), and only a function that names
+`arguments` pays for it. A function is only callable through the uniform call
 path. `this` is bound for ordinary functions and the script, arrows capture it
 lexically, and `class` bodies/`new`/`call`/`apply`/`bind` are layered on top of
 the same record by the dynamic runtime (`docs/internals/OBJECTS.md`, section 7).

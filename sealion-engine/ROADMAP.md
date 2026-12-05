@@ -89,13 +89,16 @@
 ### 0.10.0
 
 - [ ] Error handling
-- [ ] Array destructuring
+- [x] Rest and spread: `...rest` parameters, `f(...args)`, `[...a]` and `{...o}`
+- [x] The `arguments` object (array-like, unmapped)
+- [x] Destructuring: `var`/`let`/`const`, parameters, catch parameters, loop heads
 - [ ] Passing the `Acorn` and `SICP` baselines
 
 ### 0.11.0
 
 - [ ] `using` keyword
-- [ ] Class fields, accessors, private members and `new.target`
+- [x] Class fields, static fields, static blocks and accessors
+- [ ] Private members and `new.target`
 
 #### 0.11.0 (NodeJS modules)
 

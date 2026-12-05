@@ -14,9 +14,9 @@ use oxc_ast::ast::{
 use crate::Error;
 
 use super::{
-    ANONYMOUS_MODULE, ClassMethodPlan, ClassPlan, DEFAULT_BINDING, FunctionBodyPlan, FunctionPlan,
-    ImportBinding, ImportKind, ImportRequest, NAMESPACE_BINDING, ParamPlan, Program, ScopeId,
-    ScopePlan, SuperHome, node_key,
+    ANONYMOUS_MODULE, ClassMethodPlan, ClassPlan, DEFAULT_BINDING, FieldPlan, FunctionBodyPlan,
+    FunctionPlan, ImportBinding, ImportKind, ImportRequest, MemberKind, NAMESPACE_BINDING,
+    ParamPlan, Program, ScopeId, ScopePlan, StaticInitPlan, SuperHome, node_key,
 };
 
 pub fn build_program_plan<'a>(
@@ -45,6 +45,7 @@ pub fn build_program_plan<'a>(
         None,
         "__script".to_string(),
         Vec::new(),
+        None,
         FunctionBodyPlan::Statements(program.body.as_slice()),
         true,
         false,
@@ -147,18 +148,30 @@ impl<'a> Planner<'a> {
         scope: ScopeId,
         decl: &'a VariableDeclaration<'a>,
     ) -> Result<(), Error> {
+        let lexical = decl.kind != VariableDeclarationKind::Var;
         let is_const = decl.kind == VariableDeclarationKind::Const;
+        for var in &decl.declarations {
+            self.add_pattern_bindings(scope, &var.id, lexical, is_const);
+        }
+        Ok(())
+    }
+
+    /// Adds every name a binding pattern names to `scope`, giving each the
+    /// temporal dead zone and immutability the declaration kind asks for.
+    fn add_pattern_bindings(
+        &mut self,
+        scope: ScopeId,
+        pattern: &'a BindingPattern<'a>,
+        lexical: bool,
+        is_const: bool,
+    ) {
+        let mut names = Vec::new();
+        collect_pattern_names(pattern, &mut names);
         let mut tdz_slots = Vec::new();
         let mut consts = Vec::new();
-        for var in &decl.declarations {
-            let BindingPattern::BindingIdentifier(id) = &var.id else {
-                return Err(Error::Unsupported(
-                    "destructuring bindings are not supported".to_string(),
-                ));
-            };
-            let name = id.name.as_str();
+        for name in names {
             let slot = self.add_binding(scope, name);
-            if decl.kind != VariableDeclarationKind::Var {
+            if lexical {
                 tdz_slots.push(slot);
             }
             if is_const {
@@ -168,7 +181,6 @@ impl<'a> Planner<'a> {
         let scope_plan = &mut self.scopes[scope.0];
         scope_plan.tdz.extend(tdz_slots);
         scope_plan.consts.extend(consts);
-        Ok(())
     }
 
     fn root_scope(&self, plan_id: usize) -> ScopeId {
@@ -181,6 +193,7 @@ impl<'a> Planner<'a> {
         parent_scope: Option<ScopeId>,
         name: String,
         params: Vec<ParamPlan<'a>>,
+        rest: Option<&'a BindingPattern<'a>>,
         body: FunctionBodyPlan<'a>,
         is_script: bool,
         is_arrow: bool,
@@ -205,11 +218,22 @@ impl<'a> Planner<'a> {
             is_arrow,
             super_home: None,
             forwards_super: false,
+            rest: None,
+            uses_arguments: false,
+            instance_fields: Vec::new(),
         });
 
         for param in &params {
-            let slot = self.add_binding(root_scope, param.name);
-            self.scopes[root_scope.0].tdz.insert(slot);
+            match param.pattern {
+                Some(pattern) => self.add_pattern_bindings(root_scope, pattern, true, false),
+                None => {
+                    let slot = self.add_binding(root_scope, param.name);
+                    self.scopes[root_scope.0].tdz.insert(slot);
+                }
+            }
+        }
+        if let Some(pattern) = rest {
+            self.add_pattern_bindings(root_scope, pattern, true, false);
         }
         if let Some(name) = self_binding {
             self.add_binding(root_scope, name);
@@ -221,6 +245,9 @@ impl<'a> Planner<'a> {
         }
 
         for param in &params {
+            if let Some(pattern) = param.pattern {
+                self.scan_pattern(id, root_scope, pattern)?;
+            }
             if let Some(init) = param.init {
                 self.scan_expression(id, root_scope, init)?;
             }
@@ -233,7 +260,12 @@ impl<'a> Planner<'a> {
                 self.scan_expression(id, root_scope, expression)?;
             }
         }
+        if self.functions[id].uses_arguments {
+            // Only a function that reads `arguments` pays for the object.
+            self.add_binding(root_scope, "arguments");
+        }
         self.functions[id].params = params;
+        self.functions[id].rest = rest;
         Ok(id)
     }
 
@@ -254,7 +286,8 @@ impl<'a> Planner<'a> {
         let child = self.build_function_plan(
             Some(scope),
             name,
-            params,
+            params.list,
+            params.rest,
             body,
             false,
             is_arrow,
@@ -344,7 +377,7 @@ impl<'a> Planner<'a> {
             Statement::ExportDeclaration(decl) => match &decl.declaration {
                 Declaration::VariableDeclaration(var) => {
                     self.scan_variable_declaration(plan_id, scope, var)?;
-                    for name in declared_names(var)? {
+                    for name in declared_names(var) {
                         self.add_export(name, name);
                     }
                 }
@@ -697,6 +730,9 @@ impl<'a> Planner<'a> {
                     self.add_variables(inner, decl)?;
                     loop_scope = inner;
                 }
+                for var in &decl.declarations {
+                    self.scan_pattern(plan_id, loop_scope, &var.id)?;
+                }
             }
             ForStatementLeft::AssignmentTargetIdentifier(_) => {}
             ForStatementLeft::StaticMemberExpression(access) => {
@@ -749,52 +785,116 @@ impl<'a> Planner<'a> {
         let proto_slot = ctor_slot + 1;
         let mut ctor = None;
         let mut methods = Vec::new();
+        let mut instance_fields = Vec::new();
+        let mut static_inits = Vec::new();
         for element in &class.body.body {
-            let ClassElement::MethodDefinition(method) = element else {
-                return Err(Error::Unsupported(
-                    "class fields and static blocks are not supported".to_string(),
-                ));
-            };
-            if !matches!(
-                method.kind,
-                MethodDefinitionKind::Constructor | MethodDefinitionKind::Method
-            ) {
-                return Err(Error::Unsupported(
-                    "class getters and setters are not supported".to_string(),
-                ));
-            }
-            let name = class_member_name(&method.key).ok_or_else(|| {
-                Error::Unsupported("computed class members are not supported".to_string())
-            })?;
-            let body = method
-                .value
-                .body
-                .as_ref()
-                .ok_or_else(|| Error::Unsupported("class method without a body".to_string()))?;
-            let plan = self.build_method_plan(plan_id, class_scope, name, &method.value, body)?;
-            let home = SuperHome {
-                scope: class_scope,
-                ctor_slot,
-                proto_slot,
-                is_static: method.r#static,
-            };
-            self.functions[plan].super_home = Some(home);
-            self.functions[plan_id].members.push(plan);
-            self.mark_captured(class_scope);
-            if method.kind == MethodDefinitionKind::Constructor {
-                if method.r#static {
-                    return Err(Error::Unsupported(
-                        "static constructors are not supported".to_string(),
-                    ));
+            match element {
+                ClassElement::MethodDefinition(method) => {
+                    let name = class_member_name(&method.key).ok_or_else(|| {
+                        Error::Unsupported("computed class members are not supported".to_string())
+                    })?;
+                    let body = method.value.body.as_ref().ok_or_else(|| {
+                        Error::Unsupported("class method without a body".to_string())
+                    })?;
+                    let plan =
+                        self.build_method_plan(plan_id, class_scope, name, &method.value, body)?;
+                    let home = SuperHome {
+                        scope: class_scope,
+                        ctor_slot,
+                        proto_slot,
+                        is_static: method.r#static,
+                    };
+                    self.functions[plan].super_home = Some(home);
+                    self.functions[plan_id].members.push(plan);
+                    self.mark_captured(class_scope);
+                    if method.kind == MethodDefinitionKind::Constructor {
+                        if method.r#static {
+                            return Err(Error::Unsupported(
+                                "static constructors are not supported".to_string(),
+                            ));
+                        }
+                        ctor = Some(plan);
+                    } else {
+                        self.add_string(name.to_string());
+                        methods.push(ClassMethodPlan {
+                            name,
+                            plan,
+                            is_static: method.r#static,
+                            kind: match method.kind {
+                                MethodDefinitionKind::Get => MemberKind::Get,
+                                MethodDefinitionKind::Set => MemberKind::Set,
+                                _ => MemberKind::Method,
+                            },
+                        });
+                    }
                 }
-                ctor = Some(plan);
-            } else {
-                self.add_string(name.to_string());
-                methods.push(ClassMethodPlan {
-                    name,
-                    plan,
-                    is_static: method.r#static,
-                });
+                ClassElement::PropertyDefinition(field) => {
+                    let name = class_member_name(&field.key).ok_or_else(|| {
+                        Error::Unsupported(
+                            "computed and private class fields are not supported".to_string(),
+                        )
+                    })?;
+                    self.add_string(name.to_string());
+                    if field.r#static {
+                        let body = match &field.value {
+                            Some(value) => FunctionBodyPlan::Expression(value),
+                            None => FunctionBodyPlan::Statements(&[]),
+                        };
+                        let plan = self.build_function_plan(
+                            Some(class_scope),
+                            format!("js_static_{}", self.functions.len()),
+                            Vec::new(),
+                            None,
+                            body,
+                            false,
+                            false,
+                            None,
+                        )?;
+                        self.functions[plan].super_home = Some(SuperHome {
+                            scope: class_scope,
+                            ctor_slot,
+                            proto_slot,
+                            is_static: true,
+                        });
+                        self.functions[plan_id].members.push(plan);
+                        self.mark_captured(class_scope);
+                        static_inits.push(StaticInitPlan {
+                            name: Some(name),
+                            plan,
+                        });
+                    } else {
+                        instance_fields.push(FieldPlan {
+                            name,
+                            value: field.value.as_ref(),
+                        });
+                    }
+                }
+                ClassElement::StaticBlock(block) => {
+                    let plan = self.build_function_plan(
+                        Some(class_scope),
+                        format!("js_static_{}", self.functions.len()),
+                        Vec::new(),
+                        None,
+                        FunctionBodyPlan::Statements(block.body.as_slice()),
+                        false,
+                        false,
+                        None,
+                    )?;
+                    self.functions[plan].super_home = Some(SuperHome {
+                        scope: class_scope,
+                        ctor_slot,
+                        proto_slot,
+                        is_static: true,
+                    });
+                    self.functions[plan_id].members.push(plan);
+                    self.mark_captured(class_scope);
+                    static_inits.push(StaticInitPlan { name: None, plan });
+                }
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "class element not supported: {other:?}"
+                    )));
+                }
             }
         }
 
@@ -806,6 +906,7 @@ impl<'a> Planner<'a> {
                     Some(class_scope),
                     name,
                     Vec::new(),
+                    None,
                     FunctionBodyPlan::Statements(&[]),
                     false,
                     false,
@@ -826,6 +927,16 @@ impl<'a> Planner<'a> {
             }
         };
 
+        // Field initializers run in the constructor, so their nested functions
+        // belong to the constructor's plan.
+        for field in &instance_fields {
+            if let Some(value) = field.value {
+                let scope = self.functions[ctor].root_scope;
+                self.scan_expression(ctor, scope, value)?;
+            }
+        }
+        self.functions[ctor].instance_fields = instance_fields.clone();
+
         self.classes.insert(
             key,
             ClassPlan {
@@ -836,6 +947,7 @@ impl<'a> Planner<'a> {
                 name_binding: class.id.as_ref().map(|id| id.name.as_str()),
                 ctor_slot,
                 proto_slot,
+                static_inits,
             },
         );
         Ok(())
@@ -855,7 +967,8 @@ impl<'a> Planner<'a> {
         self.build_function_plan(
             Some(class_scope),
             child_name,
-            params,
+            params.list,
+            params.rest,
             FunctionBodyPlan::Statements(body.statements.as_slice()),
             false,
             false,
@@ -888,12 +1001,8 @@ impl<'a> Planner<'a> {
             .blocks
             .insert(node_key(handler), catch_scope);
         if let Some(param) = &handler.param {
-            let BindingPattern::BindingIdentifier(id) = &param.pattern else {
-                return Err(Error::Unsupported(
-                    "destructuring catch parameters are not supported".to_string(),
-                ));
-            };
-            self.add_binding(catch_scope, id.name.as_str());
+            self.add_pattern_bindings(catch_scope, &param.pattern, false, false);
+            self.scan_pattern(plan_id, catch_scope, &param.pattern)?;
         }
         self.scan_statements(plan_id, catch_scope, handler.body.body.as_slice())
     }
@@ -951,7 +1060,8 @@ impl<'a> Planner<'a> {
         let child = self.build_function_plan(
             Some(root),
             child_name,
-            params,
+            params.list,
+            params.rest,
             FunctionBodyPlan::Statements(body.statements.as_slice()),
             false,
             false,
@@ -970,8 +1080,55 @@ impl<'a> Planner<'a> {
         decl: &'a VariableDeclaration<'a>,
     ) -> Result<(), Error> {
         for var in &decl.declarations {
+            self.scan_pattern(plan_id, scope, &var.id)?;
             if let Some(init) = &var.init {
                 self.scan_expression(plan_id, scope, init)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Walks a binding pattern for the function expressions, string literals
+    /// and computed keys its defaults may contain.
+    fn scan_pattern(
+        &mut self,
+        plan_id: usize,
+        scope: ScopeId,
+        pattern: &'a BindingPattern<'a>,
+    ) -> Result<(), Error> {
+        match pattern {
+            BindingPattern::BindingIdentifier(_) => {}
+            BindingPattern::AssignmentPattern(assignment) => {
+                self.scan_pattern(plan_id, scope, &assignment.left)?;
+                self.scan_expression(plan_id, scope, &assignment.right)?;
+            }
+            BindingPattern::ObjectPattern(object) => {
+                for property in &object.properties {
+                    match &property.key {
+                        PropertyKey::StaticIdentifier(id) => {
+                            self.add_string(id.name.as_str().to_string());
+                        }
+                        key => {
+                            if let Some(name) = key.static_name() {
+                                self.add_string(name.display().to_string());
+                            } else if let Some(expression) = key.as_expression() {
+                                self.scan_expression(plan_id, scope, expression)?;
+                            }
+                        }
+                    }
+                    self.scan_pattern(plan_id, scope, &property.value)?;
+                }
+                if let Some(rest) = &object.rest {
+                    self.scan_pattern(plan_id, scope, &rest.argument)?;
+                }
+            }
+            BindingPattern::ArrayPattern(array) => {
+                for element in array.elements.iter().flatten() {
+                    self.scan_pattern(plan_id, scope, element)?;
+                }
+                if let Some(rest) = &array.rest {
+                    self.scan_pattern(plan_id, scope, &rest.argument)?;
+                }
             }
         }
         Ok(())
@@ -987,6 +1144,7 @@ impl<'a> Planner<'a> {
         expr: &'a Expression<'a>,
     ) -> Result<(), Error> {
         match expr {
+            Expression::Identifier(id) => self.note_identifier(plan_id, id.name.as_str()),
             Expression::StringLiteral(lit) => self.add_string(lit.value.display().to_string()),
             Expression::TemplateLiteral(template) => {
                 for quasi in &template.quasis {
@@ -1081,6 +1239,9 @@ impl<'a> Planner<'a> {
             Expression::ObjectExpression(object) => {
                 for property in &object.properties {
                     let ObjectPropertyKind::ObjectProperty(property) = property else {
+                        if let ObjectPropertyKind::SpreadProperty(spread) = property {
+                            self.scan_expression(plan_id, scope, &spread.argument)?;
+                        }
                         continue;
                     };
                     match &property.key {
@@ -1146,6 +1307,23 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    /// Records that `name` is read, which for `arguments` means the enclosing
+    /// function has to build the object. An arrow inherits `arguments` from the
+    /// nearest enclosing ordinary function, so the flag lands there.
+    fn note_identifier(&mut self, plan_id: usize, name: &str) {
+        if name != "arguments" {
+            return;
+        }
+        let mut current = Some(plan_id);
+        while let Some(id) = current {
+            if !self.functions[id].is_arrow {
+                self.functions[id].uses_arguments = true;
+                return;
+            }
+            current = self.functions[id].parent;
+        }
+    }
+
     /// Walks an assignment target's object and computed key, which may contain
     /// function expressions or string literals of their own.
     fn scan_target(
@@ -1179,25 +1357,60 @@ fn class_member_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
     }
 }
 
-fn collect_params<'a>(params: &'a FormalParameters<'a>) -> Result<Vec<ParamPlan<'a>>, Error> {
-    if params.rest.is_some() {
-        return Err(Error::Unsupported(
-            "rest parameters are not supported".to_string(),
-        ));
-    }
+/// A parameter list: the declared parameters and the `...rest` name, if any.
+struct Params<'a> {
+    list: Vec<ParamPlan<'a>>,
+    rest: Option<&'a BindingPattern<'a>>,
+}
+
+fn collect_params<'a>(params: &'a FormalParameters<'a>) -> Result<Params<'a>, Error> {
     let mut out = Vec::new();
     for param in &params.items {
-        let BindingPattern::BindingIdentifier(id) = &param.pattern else {
-            return Err(Error::Unsupported(
-                "destructuring parameters are not supported".to_string(),
-            ));
+        let pattern = match &param.pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                out.push(ParamPlan {
+                    name: id.name.as_str(),
+                    pattern: None,
+                    init: param.initializer.as_deref(),
+                });
+                continue;
+            }
+            pattern => pattern,
         };
         out.push(ParamPlan {
-            name: id.name.as_str(),
+            name: "",
+            pattern: Some(pattern),
             init: param.initializer.as_deref(),
         });
     }
-    Ok(out)
+    let rest = params.rest.as_ref().map(|rest| &rest.rest.argument);
+    Ok(Params { list: out, rest })
+}
+
+/// Every name a binding pattern binds, in source order.
+fn collect_pattern_names<'a>(pattern: &'a BindingPattern<'a>, out: &mut Vec<&'a str>) {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => out.push(id.name.as_str()),
+        BindingPattern::AssignmentPattern(assignment) => {
+            collect_pattern_names(&assignment.left, out);
+        }
+        BindingPattern::ObjectPattern(object) => {
+            for property in &object.properties {
+                collect_pattern_names(&property.value, out);
+            }
+            if let Some(rest) = &object.rest {
+                collect_pattern_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(array) => {
+            for element in array.elements.iter().flatten() {
+                collect_pattern_names(element, out);
+            }
+            if let Some(rest) = &array.rest {
+                collect_pattern_names(&rest.argument, out);
+            }
+        }
+    }
 }
 
 /// The name a function declaration binds, or an error for an anonymous one.
@@ -1218,17 +1431,12 @@ fn class_name<'a>(class: &'a Class<'a>) -> Result<&'a str, Error> {
 }
 
 /// The names a `var`/`let`/`const` declaration binds.
-fn declared_names<'a>(decl: &'a VariableDeclaration<'a>) -> Result<Vec<&'a str>, Error> {
+fn declared_names<'a>(decl: &'a VariableDeclaration<'a>) -> Vec<&'a str> {
     let mut names = Vec::with_capacity(decl.declarations.len());
     for declarator in &decl.declarations {
-        let BindingPattern::BindingIdentifier(id) = &declarator.id else {
-            return Err(Error::Unsupported(
-                "destructuring bindings are not supported".to_string(),
-            ));
-        };
-        names.push(id.name.as_str());
+        collect_pattern_names(&declarator.id, &mut names);
     }
-    Ok(names)
+    names
 }
 
 /// The name an import or export names a binding by.

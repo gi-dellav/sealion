@@ -20,8 +20,8 @@ use cranelift_object::ObjectModule;
 use crate::{
     Error,
     compiler::{
-        make_f64_binary_signature, make_f64_ternary_signature, make_f64_unary_signature,
-        make_i64_unary_signature, make_nullary_f64_signature,
+        make_f64_binary_signature, make_f64_quad_to_f64_signature, make_f64_ternary_signature,
+        make_f64_unary_signature, make_i64_unary_signature, make_nullary_f64_signature,
     },
 };
 
@@ -407,6 +407,44 @@ impl Builtins {
             let parse_id =
                 module.declare_function("sealion_date_parse", Linkage::Import, &unary_sig)?;
             funcs.insert("sealion_date_parse", parse_id);
+
+            // Spread, rest parameters, `arguments` and accessors.
+            let push_sig = crate::compiler::make_i64_f64_void_signature(module);
+            for name in ["sealion_list_push", "sealion_list_extend"] {
+                let id = module.declare_function(name, Linkage::Import, &push_sig)?;
+                funcs.insert(name, id);
+            }
+            let list_new_id =
+                module.declare_function("sealion_list_new", Linkage::Import, &pointer_sig)?;
+            funcs.insert("sealion_list_new", list_new_id);
+            let block_id =
+                module.declare_function("sealion_list_block", Linkage::Import, &length_sig)?;
+            funcs.insert("sealion_list_block", block_id);
+            let i64_to_f64_sig = make_i64_to_f64_signature(module);
+            for name in ["sealion_list_array", "sealion_arguments"] {
+                let id = module.declare_function(name, Linkage::Import, &i64_to_f64_sig)?;
+                funcs.insert(name, id);
+            }
+            let rest_args_sig = make_i64_pair_to_f64_signature(module);
+            let rest_args_id =
+                module.declare_function("sealion_rest_args", Linkage::Import, &rest_args_sig)?;
+            funcs.insert("sealion_rest_args", rest_args_id);
+            for name in [
+                "sealion_iter_at",
+                "sealion_array_rest",
+                "sealion_object_spread",
+                "sealion_object_rest",
+            ] {
+                let id = module.declare_function(name, Linkage::Import, &binary_sig)?;
+                funcs.insert(name, id);
+            }
+            let accessor_sig = make_f64_quad_to_f64_signature(module);
+            let accessor_id = module.declare_function(
+                "sealion_object_define_accessor",
+                Linkage::Import,
+                &accessor_sig,
+            )?;
+            funcs.insert("sealion_object_define_accessor", accessor_id);
         }
 
         let names = MATH_CONSTANTS

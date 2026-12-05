@@ -10,6 +10,34 @@ use crate::{
     value,
 };
 
+/// A host helper the dynamic runtime provides. The AOT backend declares none,
+/// so a construct that needs one is rejected with the message the engine uses
+/// to retry the program against the dynamic runtime.
+pub(super) fn runtime_fn(ctx: &CodegenCtx<'_>, name: &str) -> Result<FuncRef, Error> {
+    ctx.builtin_refs
+        .get(name)
+        .copied()
+        .ok_or_else(|| Error::Unsupported(format!("{} requires the dynamic runtime", label(name))))
+}
+
+/// The construct a host helper serves, for the error the AOT backend raises.
+fn label(name: &str) -> &str {
+    match name {
+        "sealion_rest_args" => "a rest parameter",
+        "sealion_arguments" => "`arguments`",
+        "sealion_iter_at" | "sealion_array_rest" => "destructuring",
+        "sealion_object_spread" => "object spread",
+        "sealion_object_rest" => "object rest",
+        "sealion_object_define_accessor" => "a getter or setter",
+        "sealion_list_new"
+        | "sealion_list_push"
+        | "sealion_list_extend"
+        | "sealion_list_block"
+        | "sealion_list_array" => "spread",
+        other => other,
+    }
+}
+
 pub(super) fn call_calloc(builder: &mut FunctionBuilder, calloc_ref: FuncRef, size: i64) -> Value {
     let one = builder.ins().iconst(types::I64, 1);
     let size = builder.ins().iconst(types::I64, size);

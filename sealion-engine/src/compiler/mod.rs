@@ -27,9 +27,11 @@ mod class;
 mod esm;
 mod expr;
 mod flow;
+mod lists;
 mod loops;
 mod numeric;
 mod object;
+mod pattern;
 mod signature;
 mod stmt;
 mod support;
@@ -39,6 +41,7 @@ pub(crate) use signature::*;
 use expr::{compile_default, compile_expr, compile_string_data};
 use flow::emit_exception_check;
 use numeric::analyze_numeric_bindings;
+use pattern::bind_pattern;
 use stmt::compile_statements;
 use support::{
     alloc_env, declare_vars, hidden_value, init_local_slots, init_slots, new_closure, store_var,
@@ -425,7 +428,18 @@ pub fn compile_functions<'a>(
                     Some(init) => compile_default(&mut builder, &ctx, &mut flow, arg, init)?,
                     None => arg,
                 };
-                store_var(&mut builder, &ctx, param.name, value)?;
+                match param.pattern {
+                    Some(pattern) => bind_pattern(&mut builder, &ctx, &mut flow, pattern, value)?,
+                    None => store_var(&mut builder, &ctx, param.name, value)?,
+                }
+            }
+            if let Some(pattern) = plan.rest {
+                let value = lists::rest_args(&mut builder, &ctx, args_param, plan.params.len())?;
+                bind_pattern(&mut builder, &ctx, &mut flow, pattern, value)?;
+            }
+            if plan.uses_arguments {
+                let value = lists::arguments_object(&mut builder, &ctx, args_param)?;
+                store_var(&mut builder, &ctx, "arguments", value)?;
             }
         }
 
@@ -465,6 +479,20 @@ pub fn compile_functions<'a>(
             emit_exception_check(&mut builder, &ctx, &flow)?;
             builder.ins().jump(skip, &[]);
             builder.switch_to_block(skip);
+        }
+
+        // Class fields that belong to this constructor initialise after
+        // `super(...)` has run and before the constructor body, as the
+        // specification orders them.
+        if !plan.instance_fields.is_empty() {
+            let this = support::load_var(&mut builder, &ctx, "this")?;
+            for field in &plan.instance_fields {
+                let value = match field.value {
+                    Some(expression) => compile_expr(&mut builder, &ctx, &mut flow, expression)?,
+                    None => value::undefined(&mut builder),
+                };
+                object::set_named(&mut builder, &ctx, &flow, this, field.name, value)?;
+            }
         }
 
         let out = match plan.body {

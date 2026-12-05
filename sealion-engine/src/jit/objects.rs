@@ -71,6 +71,16 @@ pub(super) struct JsObject {
     /// Own properties that exist but are not enumerable, so `for..in` and
     /// `Object.keys` skip them (`constructor` and a function's `prototype`).
     pub(super) hidden: Vec<JsString>,
+    /// Own accessor properties: a getter, a setter or both. They live outside
+    /// `slots`, so a gathered accessor never looks like a data property.
+    pub(super) accessors: Vec<Accessor>,
+}
+
+/// One own accessor property.
+pub(super) struct Accessor {
+    pub(super) key: JsString,
+    pub(super) getter: Option<f64>,
+    pub(super) setter: Option<f64>,
 }
 
 /// The own property values, parallel to `Shape::names`.
@@ -260,6 +270,42 @@ impl JsObject {
         }
     }
 
+    /// The getter and setter of the own accessor property `key`.
+    fn accessor(&self, key: &JsString) -> Option<(Option<f64>, Option<f64>)> {
+        self.accessors
+            .iter()
+            .find(|accessor| accessor.key == *key)
+            .map(|accessor| (accessor.getter, accessor.setter))
+    }
+
+    /// Defines or updates the own accessor property `key`. A data property of
+    /// the same name is removed, so an inline cache that served it misses.
+    fn define_accessor(&mut self, key: &JsString, getter: Option<f64>, setter: Option<f64>) {
+        self.remove_named(key);
+        if let Some(accessor) = self
+            .accessors
+            .iter_mut()
+            .find(|accessor| accessor.key == *key)
+        {
+            if getter.is_some() {
+                accessor.getter = getter;
+            }
+            if setter.is_some() {
+                accessor.setter = setter;
+            }
+            return;
+        }
+        self.accessors.push(Accessor {
+            key: key.clone(),
+            getter,
+            setter,
+        });
+    }
+
+    fn remove_accessor(&mut self, key: &JsString) {
+        self.accessors.retain(|accessor| accessor.key != *key);
+    }
+
     fn is_hidden(&self, key: &JsString) -> bool {
         self.hidden.iter().any(|name| name == key)
     }
@@ -275,6 +321,7 @@ fn alloc_object(prototype: Option<*mut JsObject>) -> *mut JsObject {
         prototype,
         owner: None,
         hidden: Vec::new(),
+        accessors: Vec::new(),
     }))
 }
 
@@ -317,6 +364,7 @@ pub(super) fn new_array(elements: Vec<f64>) -> *mut JsObject {
         prototype: Some(array_prototype()),
         owner: None,
         hidden: Vec::new(),
+        accessors: Vec::new(),
     }))
 }
 
@@ -330,6 +378,7 @@ pub(super) fn new_map() -> *mut JsObject {
         prototype: Some(object_prototype()),
         owner: None,
         hidden: Vec::new(),
+        accessors: Vec::new(),
     }))
 }
 
@@ -390,7 +439,7 @@ fn property_key(key: f64) -> JsString {
 /// The value of an own data property: dense array elements, the `length` of an
 /// array, the `size` of a map, then the ordinary name/value table. An index at
 /// or past an array's length is absent, so the chain keeps looking.
-fn own_property(object: &JsObject, key: &JsString) -> Option<f64> {
+fn own_data(object: &JsObject, key: &JsString) -> Option<f64> {
     if let Some(elements) = &object.elements {
         if key == "length" {
             return Some(elements.len() as f64);
@@ -425,7 +474,26 @@ fn object_at(pointer: *mut JsObject) -> &'static mut JsObject {
     unsafe { &mut *pointer }
 }
 
-/// `[[Get]]`: walks the prototype chain looking for an own data property.
+/// The value of `key` as an own property of `object`, whether it is data or an
+/// accessor. Used where only the value matters, with no receiver to pass a
+/// getter.
+fn own_property(object: &JsObject, key: &JsString) -> Option<f64> {
+    if let Some((getter, _)) = object.accessor(key) {
+        return Some(match getter {
+            Some(getter) => super::functions::call_value(
+                getter,
+                tagged_object(object as *const JsObject as *mut JsObject),
+                &[],
+            ),
+            None => tagged_undefined(),
+        });
+    }
+    own_data(object, key)
+}
+
+/// `[[Get]]`: walks the prototype chain looking for an own data property or an
+/// own accessor. A getter runs with the receiver the read started from as
+/// `this`, so a getter on a prototype still sees the object.
 pub(super) fn chain_get(object: f64, key: &JsString) -> Option<f64> {
     let mut current = object_pointer(object);
     let mut depth = 0;
@@ -433,11 +501,59 @@ pub(super) fn chain_get(object: f64, key: &JsString) -> Option<f64> {
         if depth > MAX_PROTOTYPE_DEPTH {
             break;
         }
-        let object = unsafe { &*pointer };
-        if let Some(value) = own_property(object, key) {
+        let element = unsafe { &*pointer };
+        if let Some((getter, _)) = element.accessor(key) {
+            return Some(match getter {
+                Some(getter) => super::functions::call_value(getter, object, &[]),
+                None => tagged_undefined(),
+            });
+        }
+        if let Some(value) = own_data(element, key) {
             return Some(value);
         }
-        current = object.prototype;
+        current = element.prototype;
+        depth += 1;
+    }
+    None
+}
+
+/// `key in object`, walking the prototype chain. Unlike a read this never runs
+/// a getter: the accessor only has to exist.
+pub(super) fn chain_has(object: f64, key: &JsString) -> bool {
+    let mut current = object_pointer(object);
+    let mut depth = 0;
+    while let Some(pointer) = current {
+        if depth > MAX_PROTOTYPE_DEPTH {
+            return false;
+        }
+        let element = unsafe { &*pointer };
+        if element.accessor(key).is_some() || own_data(element, key).is_some() {
+            return true;
+        }
+        current = element.prototype;
+        depth += 1;
+    }
+    false
+}
+
+/// The setter `key` names on `object`'s chain, unless a data property shadows
+/// it first. A function value starts at its property bag, where a static
+/// accessor lives.
+fn setter_in_chain(object: f64, key: &JsString) -> Option<f64> {
+    let mut current = object_pointer(object).or_else(|| super::functions::function_object(object));
+    let mut depth = 0;
+    while let Some(pointer) = current {
+        if depth > MAX_PROTOTYPE_DEPTH {
+            break;
+        }
+        let element = unsafe { &*pointer };
+        if let Some((_, setter)) = element.accessor(key) {
+            return setter;
+        }
+        if element.get_named(key).is_some() {
+            return None;
+        }
+        current = element.prototype;
         depth += 1;
     }
     None
@@ -500,7 +616,7 @@ fn set_prototype(object: f64, value: f64) {
 }
 
 /// The own enumerable string keys of `object`: array indices in order, then the
-/// named properties in insertion order.
+/// named properties and accessors in insertion order.
 fn own_keys(object: &JsObject) -> Vec<JsString> {
     let mut keys = Vec::new();
     if let Some(elements) = &object.elements {
@@ -513,6 +629,7 @@ fn own_keys(object: &JsObject) -> Vec<JsString> {
             .filter(|key| !object.is_hidden(key))
             .cloned(),
     );
+    keys.extend(object.accessors.iter().map(|accessor| accessor.key.clone()));
     keys
 }
 
@@ -525,6 +642,31 @@ pub(super) fn own_names(value: f64) -> Vec<JsString> {
 /// such property.
 pub(super) fn own_get(value: f64, key: &JsString) -> Option<f64> {
     with_object(value, |object| object.get_named(key))?
+}
+
+/// `key` as a property key, for a host helper that received an array of them.
+pub(super) fn key_of(value: f64) -> JsString {
+    property_key(value)
+}
+
+/// The own value of `key`, invoking a getter, for object spread and rest.
+pub(super) fn own_read(value: f64, key: &JsString) -> f64 {
+    let Some(pointer) = object_pointer(value) else {
+        return tagged_undefined();
+    };
+    let object = unsafe { &*pointer };
+    if let Some((getter, _)) = object.accessor(key) {
+        return match getter {
+            Some(getter) => super::functions::call_value(getter, value, &[]),
+            None => tagged_undefined(),
+        };
+    }
+    own_data(object, key).unwrap_or_else(tagged_undefined)
+}
+
+/// Defines `value[key] = property` from the host, honouring an inherited setter.
+pub(super) fn set_own(value: f64, key: &JsString, property: f64) -> f64 {
+    set_value(value, key, property)
 }
 
 /// Runs `f` with the `ToPropertyKey` form of `key`, borrowing the string when
@@ -700,6 +842,12 @@ pub(super) fn get_property(value: f64, key: &str) -> f64 {
 }
 
 fn set_value(object: f64, key: &JsString, value: f64) -> f64 {
+    if key != "__proto__"
+        && let Some(setter) = setter_in_chain(object, key)
+    {
+        super::functions::call_value(setter, object, &[value]);
+        return value;
+    }
     if super::functions::is_function(object) {
         super::functions::set_property(object, key, value);
         return value;
@@ -730,7 +878,7 @@ fn has_value(object: f64, key: &JsString) -> bool {
             || (key == "prototype" && super::functions::is_constructible(object))
             || super::functions::method_property(object, key).is_some();
     }
-    chain_get(object, key).is_some()
+    chain_has(object, key)
         || arrays::has_element(object, key)
         || maps::method_property(object, key).is_some()
         || super::dates::method_property(object, key).is_some()
@@ -755,8 +903,32 @@ extern "C" fn sealion_object_delete(object: f64, key: f64) -> f64 {
         arrays::delete_element(object, key);
         with_object(object, |object| {
             object.remove_named(key);
+            object.remove_accessor(key);
         });
         tagged_bool(true)
+    })
+}
+
+/// `Object.defineProperty(object, key, { get, set })`, restricted to the one
+/// shape the compiler produces for an accessor.
+extern "C" fn sealion_object_define_accessor(
+    object: f64,
+    key: f64,
+    getter: f64,
+    setter: f64,
+) -> f64 {
+    let getter = (getter.to_bits() >> 48 != TAG_UNDEFINED).then_some(getter);
+    let setter = (setter.to_bits() >> 48 != TAG_UNDEFINED).then_some(setter);
+    // A function value keeps its properties in a lazily created bag, so a
+    // static accessor is defined there, exactly like a static method.
+    let target = object_pointer(object).or_else(|| super::functions::function_object(object));
+    with_property_key(key, |key| {
+        if let Some(target) = target {
+            with_object(tagged_object(target), |target| {
+                target.define_accessor(key, getter, setter);
+            });
+        }
+        object
     })
 }
 
@@ -1019,6 +1191,7 @@ pub(super) fn lookup(name: &str) -> Option<usize> {
         "sealion_object_values" => sealion_object_values as *const () as usize,
         "sealion_object_entries" => sealion_object_entries as *const () as usize,
         "sealion_object_new_instance" => sealion_object_new_instance as *const () as usize,
+        "sealion_object_define_accessor" => sealion_object_define_accessor as *const () as usize,
         "sealion_instanceof" => sealion_instanceof as *const () as usize,
         _ => return None,
     })

@@ -1,8 +1,8 @@
 use cranelift_codegen::ir::{InstBuilder, Value, condcodes::IntCC, types};
 use cranelift_frontend::FunctionBuilder;
 use oxc_ast::ast::{
-    BindingPattern, BlockStatement, Expression, IfStatement, Statement, TryStatement,
-    UnaryOperator, VariableDeclaration, VariableDeclarationKind,
+    BlockStatement, Expression, IfStatement, Statement, TryStatement, UnaryOperator,
+    VariableDeclaration, VariableDeclarationKind,
 };
 
 use super::class::compile_class;
@@ -15,6 +15,7 @@ use super::loops::{
     compile_do_while, compile_for, compile_for_in, compile_for_of, compile_labelled,
     compile_switch, compile_while,
 };
+use super::pattern::bind_pattern;
 use super::support::{enter_scope, node_scope, store_var};
 use super::{Cleanup, CodegenCtx, ExceptionTarget, Flow, StmtOutcome};
 use crate::{Error, plan::node_key, value};
@@ -64,18 +65,12 @@ pub(super) fn compile_var_list<'a>(
 ) -> Result<(), Error> {
     let lexical = decl.kind != VariableDeclarationKind::Var;
     for var in &decl.declarations {
-        let BindingPattern::BindingIdentifier(id) = &var.id else {
-            return Err(Error::Unsupported(
-                "destructuring is not supported".to_string(),
-            ));
-        };
-        let name = id.name.as_str();
         if let Some(init) = &var.init {
             let value = compile_expr(builder, ctx, flow, init)?;
-            store_var(builder, ctx, name, value)?;
+            bind_pattern(builder, ctx, flow, &var.id, value)?;
         } else if lexical {
             let value = value::undefined(builder);
-            store_var(builder, ctx, name, value)?;
+            bind_pattern(builder, ctx, flow, &var.id, value)?;
         }
     }
     Ok(())
@@ -335,12 +330,7 @@ pub(super) fn compile_try<'a>(
         let catch_ctx = enter_scope(builder, ctx, catch_scope);
         let exception = take_exception(builder, ctx);
         if let Some(param) = &handler.param {
-            let BindingPattern::BindingIdentifier(id) = &param.pattern else {
-                return Err(Error::Unsupported(
-                    "destructuring catch parameters are not supported".to_string(),
-                ));
-            };
-            store_var(builder, &catch_ctx, id.name.as_str(), exception)?;
+            bind_pattern(builder, &catch_ctx, flow, &param.pattern, exception)?;
         }
 
         flow.exception = outer_exception;

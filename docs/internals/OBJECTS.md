@@ -327,13 +327,14 @@ for the pair to fit in one `env` word: `[ entry point , Box<(receiver, index)> ]
 
 ## 14. Known gaps
 
-* No property descriptors, writable/enumerable/configurable flags, accessors,
-  getters or setters (except the built-in `__proto__` shorthand).
+* No property descriptors or writable/enumerable/configurable flags. Getters
+  and setters live in a separate `accessors` list on `JsObject` (object literals
+  and classes define them; `__proto__` stays a built-in shorthand), so they
+  never appear in `slots` and an inline cache cannot serve one.
 * No `Function.prototype` object: `call`, `apply`, `bind` and `toString` are
   virtual methods of function values, so `Function.prototype.call` and
-  `Object.keys(Function)` do not exist. There is no `arguments`, no
-  `new.target`, no `Function` constructor, no class fields, getters, setters or
-  private members, and no `extends null`.
+  `Object.keys(Function)` do not exist. There is no `new.target`, no
+  `Function` constructor, no private member and no `extends null`.
 * Function property bags are the prototype-chain link for statics, so
   `Object.getPrototypeOf(f)` reports the parent's bag through its owner while
   `for..in` over a function enumerates the bag's own keys.

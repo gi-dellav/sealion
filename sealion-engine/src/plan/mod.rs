@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oxc_ast::ast::{Expression, Statement};
+use oxc_ast::ast::{BindingPattern, Expression, Statement};
 
 mod calls;
 mod planner;
@@ -27,8 +27,38 @@ pub struct ScopeId(pub usize);
 
 #[derive(Debug, Clone)]
 pub struct ParamPlan<'a> {
+    /// The parameter name for a plain identifier, `""` for a pattern.
     pub name: &'a str,
+    /// Set when the parameter destructures; every name it binds belongs to the
+    /// function's root scope.
+    pub pattern: Option<&'a BindingPattern<'a>>,
     pub init: Option<&'a Expression<'a>>,
+}
+
+/// One class field: its name and its initializer, if it has one.
+#[derive(Debug, Clone)]
+pub struct FieldPlan<'a> {
+    pub name: &'a str,
+    pub value: Option<&'a Expression<'a>>,
+}
+
+/// A `static x = ...` field or a `static { ... }` block, both of which run once
+/// when the class is defined.
+#[derive(Debug, Clone)]
+pub struct StaticInitPlan<'a> {
+    /// `Some(name)` for a field whose value is assigned to the constructor,
+    /// `None` for a block that only runs for its side effects.
+    pub name: Option<&'a str>,
+    /// The function plan that evaluates it with `this` bound to the class.
+    pub plan: usize,
+}
+
+/// What a class member is: an ordinary method, a getter or a setter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberKind {
+    Method,
+    Get,
+    Set,
 }
 
 /// Where a class method finds `super`: the scope holding the class's hidden
@@ -50,6 +80,7 @@ pub struct ClassMethodPlan<'a> {
     pub name: &'a str,
     pub plan: usize,
     pub is_static: bool,
+    pub kind: MemberKind,
 }
 
 /// The lowered form of a `class` node. The class itself is a function value (the
@@ -68,6 +99,8 @@ pub struct ClassPlan<'a> {
     pub name_binding: Option<&'a str>,
     pub ctor_slot: usize,
     pub proto_slot: usize,
+    /// Static fields and static blocks, in source order.
+    pub static_inits: Vec<StaticInitPlan<'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +168,14 @@ pub struct FunctionPlan<'a> {
     pub super_home: Option<SuperHome>,
     /// A synthesised derived-class constructor: forward `super(...arguments)`.
     pub forwards_super: bool,
+    /// The binding pattern of a `...rest` parameter, bound to an array of the
+    /// arguments that follow the declared ones.
+    pub rest: Option<&'a BindingPattern<'a>>,
+    /// `true` when the body, or an arrow nested in it, reads `arguments`, so
+    /// the prologue builds the object only when it is used.
+    pub uses_arguments: bool,
+    /// Class fields this plan initialises, for a class constructor.
+    pub instance_fields: Vec<FieldPlan<'a>>,
 }
 
 pub struct Program<'a> {

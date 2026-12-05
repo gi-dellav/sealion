@@ -17,12 +17,13 @@ use cranelift_frontend::FunctionBuilder;
 use oxc_ast::ast::Expression;
 
 use super::expr::compile_expr;
+use super::lists;
 use super::object;
 use super::support::{enter_scope, hidden_value, node_scope, store_at, store_var};
 use super::{CodegenCtx, Flow};
 use crate::{
     Error,
-    plan::{ClassPlan, SuperHome},
+    plan::{ClassPlan, MemberKind, SuperHome},
     value,
 };
 
@@ -91,7 +92,31 @@ pub(super) fn compile_class<'a>(
             prototype
         };
         let key = object::static_key(builder, &inner, method.name)?;
-        object::set(builder, &inner, flow, target, key, closure)?;
+        match method.kind {
+            MemberKind::Method => {
+                object::set(builder, &inner, flow, target, key, closure)?;
+            }
+            MemberKind::Get => {
+                let setter = value::undefined(builder);
+                lists::define_accessor(builder, &inner, target, key, closure, setter)?;
+            }
+            MemberKind::Set => {
+                let getter = value::undefined(builder);
+                lists::define_accessor(builder, &inner, target, key, getter, closure)?;
+            }
+        }
+    }
+
+    // Static fields and static blocks run once, in source order, with `this`
+    // bound to the class itself.
+    for init in &plan.static_inits {
+        let closure = super::call::compile_closure_of(builder, &inner, init.plan)?;
+        let result =
+            super::call::compile_call_value(builder, &inner, flow, closure, constructor, &[])?;
+        if let Some(name) = init.name {
+            let key = object::static_key(builder, &inner, name)?;
+            object::set(builder, &inner, flow, constructor, key, result)?;
+        }
     }
 
     Ok(constructor)

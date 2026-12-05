@@ -186,6 +186,11 @@ fn receiver(env: i64) -> f64 {
     f64::from_bits((TAG_FUNCTION << 48) | (env as u64 & PAYLOAD_MASK))
 }
 
+/// Calls a function value from the host, for an accessor the runtime invokes.
+pub(super) fn call_value(target: f64, this: f64, values: &[f64]) -> f64 {
+    invoke(target, this, values)
+}
+
 /// Calls `target` with an explicit `this` and argument list.
 fn invoke(target: f64, this: f64, values: &[f64]) -> f64 {
     let Some((code, env)) = code_and_env(target) else {

@@ -14,10 +14,11 @@ use cranelift_codegen::ir::{
     BlockArg, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value, types,
 };
 use cranelift_frontend::FunctionBuilder;
-use oxc_ast::ast::{ObjectExpression, ObjectPropertyKind, PropertyKey};
+use oxc_ast::ast::{ObjectExpression, ObjectPropertyKind, PropertyKey, PropertyKind};
 
 use super::expr::{compile_expr, compile_string_data};
-use super::flow::raise_error;
+use super::flow::{emit_exception_check, raise_error};
+use super::lists;
 use super::{CodegenCtx, Flow};
 use crate::{Error, builtins::raise, value};
 
@@ -82,7 +83,10 @@ pub(super) fn get<'a>(
         raise::READ_UNDEFINED,
     )?;
     let call = builder.ins().call(ops(ctx)?.get, &[object, key]);
-    Ok(builder.inst_results(call)[0])
+    let value = builder.inst_results(call)[0];
+    // The key may name an accessor, whose getter can raise.
+    emit_exception_check(builder, ctx, flow)?;
+    Ok(value)
 }
 
 /// Writes `object[key] = value` and yields `value`.
@@ -103,7 +107,10 @@ pub(super) fn set<'a>(
         raise::SET_UNDEFINED,
     )?;
     let call = builder.ins().call(ops(ctx)?.set, &[object, key, value]);
-    Ok(builder.inst_results(call)[0])
+    let result = builder.inst_results(call)[0];
+    // The key may name an inherited setter, which can raise.
+    emit_exception_check(builder, ctx, flow)?;
+    Ok(result)
 }
 
 /// `key in object`.
@@ -246,6 +253,7 @@ pub(super) fn get_named<'a>(
     let key = static_key(builder, ctx, name)?;
     let call = builder.ins().call(ops.get_cached, &[object, key, cache]);
     let value = builder.inst_results(call)[0];
+    emit_exception_check(builder, ctx, flow)?;
     builder.ins().jump(join, &[BlockArg::Value(value)]);
 
     builder.switch_to_block(join);
@@ -318,6 +326,7 @@ pub(super) fn set_named<'a>(
         .ins()
         .call(ops.set_cached, &[object, key, value, cache]);
     let result = builder.inst_results(call)[0];
+    emit_exception_check(builder, ctx, flow)?;
     builder.ins().jump(join, &[BlockArg::Value(result)]);
 
     builder.switch_to_block(join);
@@ -383,19 +392,27 @@ pub(super) fn compile_object_literal<'a>(
     let result = value::object(builder, pointer);
 
     for property in &object.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = property else {
-            return Err(Error::Unsupported(
-                "object spread is not supported".to_string(),
-            ));
-        };
-        if property.kind.is_accessor() {
-            return Err(Error::Unsupported(
-                "getters and setters are not supported".to_string(),
-            ));
+        match property {
+            ObjectPropertyKind::SpreadProperty(spread) => {
+                let source = compile_expr(builder, ctx, flow, &spread.argument)?;
+                lists::object_spread(builder, ctx, result, source)?;
+            }
+            ObjectPropertyKind::ObjectProperty(property) => {
+                let key = literal_key(builder, ctx, flow, &property.key)?;
+                if property.kind.is_accessor() {
+                    let function = compile_expr(builder, ctx, flow, &property.value)?;
+                    let (getter, setter) = if property.kind == PropertyKind::Get {
+                        (function, value::undefined(builder))
+                    } else {
+                        (value::undefined(builder), function)
+                    };
+                    lists::define_accessor(builder, ctx, result, key, getter, setter)?;
+                } else {
+                    let value = compile_expr(builder, ctx, flow, &property.value)?;
+                    set(builder, ctx, flow, result, key, value)?;
+                }
+            }
         }
-        let key = literal_key(builder, ctx, flow, &property.key)?;
-        let value = compile_expr(builder, ctx, flow, &property.value)?;
-        set(builder, ctx, flow, result, key, value)?;
     }
 
     Ok(result)

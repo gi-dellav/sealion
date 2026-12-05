@@ -375,16 +375,20 @@ fn objects_stringify_and_flow_through_functions() {
 }
 
 #[test]
-fn unsupported_object_shapes_are_rejected() {
-    for source in [
-        "var o = {...{a: 1}}; 0;",
-        "var o = {get a() { return 1; }}; 0;",
-    ] {
-        assert!(
-            Engine::new().compile_jit(source).is_err(),
-            "expected a rejection for {source}"
-        );
-    }
+fn object_literals_spread_and_define_accessors() {
+    assert_eq!(run("var o = {...{a: 1}, b: 2}; o.a + o.b;"), 3);
+    assert_eq!(
+        run("var base = {a: 1}; var o = {b: 2, ...base}; o.a + o.b + o.b;"),
+        5
+    );
+    assert_eq!(run("var o = {get a() { return 7; }}; o.a;"), 7);
+    assert_eq!(
+        run(
+            "var o = {_v: 1, get v() { return this._v; }, set v(n) { this._v = n; }}; o.v = 5; o.v;"
+        ),
+        5
+    );
+    assert_eq!(run("var o = {...{a: 1}}; Object.keys(o).length;"), 1);
 }
 
 #[test]
@@ -1917,10 +1921,9 @@ fn for_of_iterates_arrays_strings_and_maps() {
             .compile_jit("for (const v of [1]) { } v;")
             .is_err()
     );
-    assert!(
-        sealion_engine::Engine::new()
-            .compile_jit("for (const [a, b] of [[1, 2]]) { }")
-            .is_err()
+    assert_eq!(
+        run("var s = 0; for (const [a, b] of [[1, 2], [3, 4]]) { s = s + a + b; } s;"),
+        10
     );
 }
 
@@ -1988,14 +1991,9 @@ fn classes_create_instances_with_methods() {
         run("class C { m() { return 2; } } var c = new C(); [1].map(c.m.bind(c))[0];"),
         2
     );
-    // Class members the object model cannot express are rejected.
-    for source in [
-        "class C { x = 1; }",
-        "class C { static { } }",
-        "class C { get x() { return 1; } }",
-        "class C { set x(v) { } }",
-        "class C { #x() { } }",
-    ] {
+    // Private members are the remaining class shape the object model cannot
+    // express.
+    for source in ["class C { #x() { } }", "class C { #x = 1; }"] {
         assert!(
             sealion_engine::Engine::new().compile_jit(source).is_err(),
             "{source}"
@@ -2325,4 +2323,196 @@ fn bitwise_operators_convert_their_operands() {
     assert_eq!(run("(1.9 | 0);"), 1);
     assert_eq!(run("(NaN | 0);"), 0);
     assert_eq!(run("(Infinity | 0);"), 0);
+}
+
+#[test]
+fn spread_passes_array_elements_as_arguments() {
+    assert_eq!(
+        run("function f(a, b, c) { return a + b + c; } f(...[1, 2, 3]);"),
+        6
+    );
+    assert_eq!(run("function f(a, b) { return a + b; } f(1, ...[2]);"), 3);
+    assert_eq!(
+        run("function f(a, b) { return a + b; } f(...[1], ...[2], 3);"),
+        3
+    );
+    assert_eq!(
+        run("function f(a, b) { return a + b; } f(...[], ...[4, 5]);"),
+        9
+    );
+    // A spread argument reads as many elements as the array holds.
+    assert_eq!(
+        run("function f(a, b, c) { return c === undefined ? a + b : a + b + c; } f(...[1, 2]);"),
+        3
+    );
+    // Order of evaluation is the source order of the arguments.
+    assert_eq!(
+        run(
+            "var log = ''; function t(x) { log = log + x; return x; } function f() {} f(t(1), ...[t(2), t(3)], t(4)); log === '1234' ? 1 : 0;"
+        ),
+        1
+    );
+    // A receiver survives a spread call.
+    assert_eq!(
+        run("var o = {n: 2, add(a, b) { return this.n + a + b; }}; o.add(...[3, 4]);"),
+        9
+    );
+}
+
+#[test]
+fn array_literals_spread_and_keep_holes() {
+    assert_eq!(
+        run("var a = [1, 2]; var b = [...a, 3]; b.join('-') === '1-2-3' ? 1 : 0;"),
+        1
+    );
+    assert_eq!(run("var a = [1]; [...a, ...a, 2].length;"), 3);
+    assert_eq!(run("var [, b] = [1, 2]; b;"), 2);
+    assert_eq!(run("[1, , 3][1] === undefined ? 1 : 0;"), 1);
+    assert_eq!(run("[...[], 1].length;"), 1);
+}
+
+#[test]
+fn rest_parameters_collect_the_trailing_arguments() {
+    assert_eq!(run("function f(...r) { return r.length; } f(1, 2, 3);"), 3);
+    assert_eq!(
+        run("function f(a, ...r) { return a + r.length; } f(1, 2, 3);"),
+        3
+    );
+    assert_eq!(
+        run("function f(...r) { return r.join('-'); } f(1, 2) === '1-2' ? 1 : 0;"),
+        1
+    );
+    assert_eq!(run("function f(a, ...r) { return r.length; } f(1);"), 0);
+    // A rest parameter is a real array, and a fresh one per call.
+    assert_eq!(
+        run("function f(...r) { r.push(9); return r.length; } f(1) + f(1);"),
+        4
+    );
+    assert_eq!(
+        run("function f(...r) { return Array.isArray(r) ? 1 : 0; } f();"),
+        1
+    );
+}
+
+#[test]
+fn arguments_object_lists_the_call_arguments() {
+    assert_eq!(
+        run("function f() { return arguments.length; } f(1, 2, 3);"),
+        3
+    );
+    assert_eq!(run("function f() { return arguments[1]; } f(1, 2, 3);"), 2);
+    assert_eq!(run("function f() { return arguments.length; } f();"), 0);
+    // It is array-like, not an array.
+    assert_eq!(
+        run("function f() { return Array.isArray(arguments) ? 1 : 0; } f();"),
+        0
+    );
+    // An arrow reads the enclosing function's `arguments`.
+    assert_eq!(
+        run("function f() { var g = () => arguments.length; return g(); } f(1, 2);"),
+        2
+    );
+    // A declaration of the same name shadows it, as the specification says.
+    assert_eq!(
+        run("function f() { var arguments = 5; return arguments; } f(1);"),
+        5
+    );
+}
+
+#[test]
+fn destructuring_binds_every_shape() {
+    assert_eq!(run("var [a, b] = [1, 2]; a + b;"), 3);
+    assert_eq!(run("var {x, y: z} = {x: 1, y: 2}; x + z;"), 3);
+    assert_eq!(run("let [a = 5] = []; a;"), 5);
+    assert_eq!(run("let {a = 5} = {}; a;"), 5);
+    assert_eq!(run("var {a: {b}} = {a: {b: 7}}; b;"), 7);
+    assert_eq!(run("var [[a], [b]] = [[1], [2]]; a + b;"), 3);
+    assert_eq!(run("var [a, ...r] = [1, 2, 3]; a + r.length;"), 3);
+    assert_eq!(run("var {a, ...r} = {a: 1, b: 2, c: 3}; a + r.b + r.c;"), 6);
+    // A default sees the earlier bindings of the same pattern.
+    assert_eq!(run("var [a, b = a + 1] = [4]; a + b;"), 9);
+    // Strings and maps iterate like `for..of`.
+    assert_eq!(
+        run(r#"var [a, b] = "hi"; a === "h" && b === "i" ? 1 : 0;"#),
+        1
+    );
+    assert_eq!(run("const {a} = {a: 1}; a;"), 1);
+    assert_eq!(run("var {['k']: v} = {k: 8}; v;"), 8);
+}
+
+#[test]
+fn destructuring_reaches_parameters_catch_and_loop_heads() {
+    assert_eq!(
+        run("function f({a}, [b]) { return a + b; } f({a: 1}, [2]);"),
+        3
+    );
+    assert_eq!(run("function f({a = 4} = {}) { return a; } f();"), 4);
+    assert_eq!(run("function f(...[a, b]) { return a + b; } f(1, 2);"), 3);
+    assert_eq!(
+        run("function f([a, ...r]) { return a + r.length; } f([1, 2, 3]);"),
+        3
+    );
+    assert_eq!(run("try { throw {code: 7}; } catch ({code}) { code; }"), 7);
+    assert_eq!(
+        run("var s = 0; for (const {k} of [{k: 1}, {k: 2}]) { s = s + k; } s;"),
+        3
+    );
+    assert_eq!(
+        run("var s = 0; for (const [a, b] of [[1, 2], [3, 4]]) { s = s + a + b; } s;"),
+        10
+    );
+}
+
+#[test]
+fn class_fields_and_static_blocks_run_in_order() {
+    assert_eq!(run("class C { x = 1; } var c = new C(); c.x;"), 1);
+    assert_eq!(
+        run("class C { y; } var c = new C(); c.y === undefined ? 1 : 0;"),
+        1
+    );
+    // Fields initialise after `super()` and before the constructor body reads
+    // them; the constructor body still wins when it assigns.
+    assert_eq!(
+        run("class C { constructor(v) { this.v = v; } d = 2; } var c = new C(3); c.v + c.d;"),
+        5
+    );
+    assert_eq!(
+        run(
+            "class A { constructor() { this.a = 1; } } class B extends A { constructor() { super(); this.b = 2; } c = 3; } var b = new B(); b.a + b.b + b.c;"
+        ),
+        6
+    );
+    assert_eq!(run("class C { static k = 5; } C.k;"), 5);
+    assert_eq!(run("class C { static { this.made = 9; } } C.made;"), 9);
+    assert_eq!(
+        run("class C { static a = 1; static b = this.a + 1; } C.b;"),
+        2
+    );
+    // A field is per instance, not shared.
+    assert_eq!(
+        run("class C { x = []; } var a = new C(); var b = new C(); a.x.push(1); b.x.length;"),
+        0
+    );
+}
+
+#[test]
+fn class_accessors_are_properties() {
+    assert_eq!(
+        run(
+            "class C { constructor() { this._v = 1; } get v() { return this._v; } set v(n) { this._v = n; } } var c = new C(); c.v = 4; c.v;"
+        ),
+        4
+    );
+    assert_eq!(run("class C { static get k() { return 3; } } C.k;"), 3);
+    assert_eq!(
+        run("class C { get v() { return 2; } } var c = new C(); c.v === 2 ? 1 : 0;"),
+        1
+    );
+    // A getter runs on every read, with the receiver as `this`.
+    assert_eq!(
+        run("var n = 0; class C { get v() { n = n + 1; return n; } } var c = new C(); c.v + c.v;"),
+        3
+    );
+    // An object literal accessor and a class accessor behave alike.
+    assert_eq!(run("var o = {get v() { return this.n; }, n: 6}; o.v;"), 6);
 }
