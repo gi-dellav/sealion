@@ -25,6 +25,13 @@ impl OptLevel {
 pub struct CompileOptions {
     /// Parse the source as TypeScript and remove type syntax before lowering.
     pub typescript: bool,
+    /// Parse and lower the source as an ECMAScript module instead of a script.
+    /// Setting a [`CompileOptions::module_path`] alone also enables this.
+    pub esm: bool,
+    /// The canonical path of the module being compiled. It is where `import`
+    /// specifiers resolve from and which module record the namespace belongs
+    /// to; a program compiled without one is an anonymous module.
+    pub module_path: Option<String>,
     /// Apply the ECMAScript 2026 transforms before lowering.
     pub es2026: bool,
     /// Cranelift optimization level.
@@ -49,6 +56,8 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             typescript: false,
+            esm: false,
+            module_path: None,
             es2026: false,
             opt_level: OptLevel::Speed,
             enable_alias_analysis: true,

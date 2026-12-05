@@ -24,6 +24,7 @@ mod array;
 mod call;
 mod chain;
 mod class;
+mod esm;
 mod expr;
 mod flow;
 mod loops;
@@ -35,7 +36,7 @@ mod support;
 
 pub(crate) use signature::*;
 
-use expr::{compile_default, compile_expr};
+use expr::{compile_default, compile_expr, compile_string_data};
 use flow::emit_exception_check;
 use numeric::analyze_numeric_bindings;
 use stmt::compile_statements;
@@ -385,6 +386,28 @@ pub fn compile_functions<'a>(
             store_var(&mut builder, &ctx, self_name, self_param)?;
         }
 
+        // An ES module's namespace is created before anything else runs, so the
+        // hoisted function declarations below are published into it and a module
+        // that is still evaluating already has one.
+        if plan.is_script
+            && let Some(path) = program.module_path
+        {
+            let key = compile_string_data(&mut builder, &ctx, path)?;
+            let namespace = *builtin_refs
+                .get("sealion_module_namespace")
+                .ok_or_else(|| {
+                    Error::Unsupported("ES modules require the dynamic runtime".to_string())
+                })?;
+            let call = builder.ins().call(namespace, &[key]);
+            let namespace = builder.inst_results(call)[0];
+            store_var(
+                &mut builder,
+                &ctx,
+                crate::plan::NAMESPACE_BINDING,
+                namespace,
+            )?;
+        }
+
         if !plan.is_script {
             let undef = value::undefined(&mut builder);
             let len = builder
@@ -459,6 +482,9 @@ pub fn compile_functions<'a>(
             // function returns `undefined`, so `new` keeps the receiver it
             // allocated unless the constructor returns an object of its own.
             let implicit = match plan.body {
+                // An ES module's exit code is 0 unless it threw: its completion
+                // value is not a status.
+                _ if plan.is_script && program.module_path.is_some() => None,
                 FunctionBodyPlan::Statements(_) if !plan.is_script => None,
                 _ => out.last,
             };

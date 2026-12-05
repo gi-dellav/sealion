@@ -387,6 +387,23 @@ impl Builtins {
                 &report_sig,
             )?;
             funcs.insert("sealion_report_exception", report_id);
+
+            // ES modules: the specifier, the importing module's directory and
+            // the exception slot; the namespace of a module by path; and the
+            // copy an `export * from` performs.
+            let import_id =
+                module.declare_function("sealion_import", Linkage::Import, &require_sig)?;
+            funcs.insert("sealion_import", import_id);
+            let namespace_id =
+                module.declare_function("sealion_module_namespace", Linkage::Import, &unary_sig)?;
+            funcs.insert("sealion_module_namespace", namespace_id);
+            let export_star_sig = make_f64_pair_void_signature(module);
+            let export_star_id = module.declare_function(
+                "sealion_export_star",
+                Linkage::Import,
+                &export_star_sig,
+            )?;
+            funcs.insert("sealion_export_star", export_star_id);
             let parse_id =
                 module.declare_function("sealion_date_parse", Linkage::Import, &unary_sig)?;
             funcs.insert("sealion_date_parse", parse_id);
@@ -632,6 +649,13 @@ fn make_f64_binary_to_i32_signature(module: &mut ObjectModule) -> Signature {
 }
 
 /// `f64 -> ()`, for a host helper called for its effect.
+fn make_f64_pair_void_signature(module: &mut ObjectModule) -> Signature {
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(types::F64));
+    sig.params.push(AbiParam::new(types::F64));
+    sig
+}
+
 fn make_f64_void_signature(module: &mut ObjectModule) -> Signature {
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(types::F64));

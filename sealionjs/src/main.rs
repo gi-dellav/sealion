@@ -149,9 +149,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         .ok_or_else(|| "missing input source file".to_string())?;
     let source = fs::read_to_string(input)
         .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
+    // An `.mjs` file is a module by definition; a `.js` file is one when it uses
+    // module syntax. Everything else keeps the CommonJS wrapper.
+    let esm = detect_esm(input, &source);
+    let canonical_entry = canonical_entry(input);
 
     let options = CompileOptions {
         typescript: cli.ts,
+        esm,
+        module_path: Some(canonical_entry.to_string_lossy().into_owned()),
         es2026: cli.es2026,
         opt_level: cli.opt_level.into(),
         enable_alias_analysis: !cli.no_alias_analysis,
@@ -289,6 +295,7 @@ fn artifact_cache_path(
     sealion_engine::require::canonical_filename(input).hash(&mut hasher);
     source.hash(&mut hasher);
     options.typescript.hash(&mut hasher);
+    options.esm.hash(&mut hasher);
     options.es2026.hash(&mut hasher);
     options.enable_alias_analysis.hash(&mut hasher);
     options.enable_verifier.hash(&mut hasher);
@@ -350,9 +357,14 @@ fn store_cached_artifact(path: &Path, bytes: &[u8]) {
 /// statement's value as the exit code.
 #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
 fn module_source(source: &str, input: &Path) -> String {
+    if detect_esm(input, source) {
+        // An ES module entry has no CommonJS prologue: it gets `import`/`export`
+        // and its exit code is 0 unless it throws.
+        return sealion_engine::require::module_body(source).to_string();
+    }
     // An absolute entry path keeps `__filename`, `module.id` and the resolved
     // directories independent of the working directory.
-    let path = sealion_engine::require::canonical_filename(input);
+    let path = canonical_entry(input);
     sealion_engine::require::wrap_script(source, &path)
 }
 
@@ -360,6 +372,33 @@ fn module_source(source: &str, input: &Path) -> String {
 #[cfg(all(feature = "jit", not(all(target_os = "linux", target_arch = "x86_64"))))]
 fn module_source(source: &str, _input: &Path) -> String {
     source.to_string()
+}
+
+/// Whether the entry file is an ES module rather than a CommonJS script.
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+fn detect_esm(input: &Path, source: &str) -> bool {
+    has_mjs_extension(input) || sealion_engine::esm::uses_module_syntax(source)
+}
+
+#[cfg(not(all(feature = "jit", target_os = "linux", target_arch = "x86_64")))]
+fn detect_esm(input: &Path, _source: &str) -> bool {
+    has_mjs_extension(input)
+}
+
+/// The entry path as the module system keys it.
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+fn canonical_entry(input: &Path) -> PathBuf {
+    sealion_engine::require::canonical_filename(input)
+}
+
+#[cfg(not(all(feature = "jit", target_os = "linux", target_arch = "x86_64")))]
+fn canonical_entry(input: &Path) -> PathBuf {
+    input.to_path_buf()
+}
+
+fn has_mjs_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mjs"))
 }
 
 fn temporary_executable_path() -> PathBuf {

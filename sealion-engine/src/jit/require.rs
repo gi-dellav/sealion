@@ -105,6 +105,13 @@ fn prologue(filename: &Path) -> String {
 
 /// The body of a module: a leading byte-order mark and a shebang line are
 /// dropped, because the prologue is prepended to the file.
+///
+/// Public so that an ES module entry, which has no prologue, strips the same
+/// prelude before it is parsed.
+pub fn module_body(source: &str) -> &str {
+    body(source)
+}
+
 fn body(source: &str) -> &str {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     if !source.starts_with("#!") {
@@ -157,16 +164,26 @@ pub fn canonical_filename(filename: &Path) -> PathBuf {
 /// ancestor. The result is canonical, so two specifiers that name the same file
 /// produce one module.
 pub fn resolve(specifier: &str, from_dir: &Path) -> Result<PathBuf, String> {
+    resolve_with(specifier, from_dir, &EXTENSIONS)
+}
+
+/// [`resolve`] with a file-extension order of the caller's choosing. An ES
+/// module import tries `mjs` before `js`; everything else is the same.
+pub fn resolve_with(
+    specifier: &str,
+    from_dir: &Path,
+    extensions: &[&str],
+) -> Result<PathBuf, String> {
     if specifier.is_empty() {
         return Err(failure_message("", from_dir));
     }
     if is_relative(specifier) {
-        return load_as_path(&from_dir.join(specifier), 0)
+        return load_as_path(&from_dir.join(specifier), extensions, 0)
             .ok_or_else(|| failure_message(specifier, from_dir));
     }
     for ancestor in from_dir.ancestors() {
         let candidate = ancestor.join("node_modules").join(specifier);
-        if let Some(path) = load_as_path(&candidate, 0) {
+        if let Some(path) = load_as_path(&candidate, extensions, 0) {
             return Ok(path);
         }
     }
@@ -194,14 +211,14 @@ fn is_relative(specifier: &str) -> bool {
 
 /// A file at `base`, or with an appended extension, or the entry point of the
 /// directory `base`.
-fn load_as_path(base: &Path, depth: usize) -> Option<PathBuf> {
+fn load_as_path(base: &Path, extensions: &[&str], depth: usize) -> Option<PathBuf> {
     if depth > MAX_DEPTH {
         return None;
     }
     if let Some(path) = canonical_file(base) {
         return Some(path);
     }
-    for extension in EXTENSIONS {
+    for extension in extensions {
         let mut candidate = base.as_os_str().to_os_string();
         candidate.push(".");
         candidate.push(extension);
@@ -213,12 +230,12 @@ fn load_as_path(base: &Path, depth: usize) -> Option<PathBuf> {
         return None;
     }
     if let Some(main) = package_main(base)
-        && let Some(path) = load_as_path(&base.join(main), depth + 1)
+        && let Some(path) = load_as_path(&base.join(main), extensions, depth + 1)
     {
         return Some(path);
     }
-    for index in ["index.js", "index.json"] {
-        if let Some(path) = canonical_file(&base.join(index)) {
+    for extension in extensions {
+        if let Some(path) = canonical_file(&base.join(format!("index.{extension}"))) {
             return Some(path);
         }
     }
@@ -283,7 +300,7 @@ extern "C" fn sealion_report_exception(value: f64) {
 /// # Safety
 ///
 /// `slot` must address a writable `[i64; 1]` followed by an `f64`.
-unsafe fn raise(slot: i64, error: f64) {
+pub(super) unsafe fn raise(slot: i64, error: f64) {
     unsafe {
         let base = slot as *mut u8;
         base.cast::<i64>().write(1);
@@ -306,7 +323,7 @@ fn require_call(specifier: f64, dir: f64) -> Result<f64, f64> {
 }
 
 /// The exports of the module at `path`, loading it first when necessary.
-fn load(path: &Path) -> Result<f64, f64> {
+pub(super) fn load(path: &Path) -> Result<f64, f64> {
     if let Some(exports) = cached_exports(path) {
         return Ok(exports);
     }
@@ -416,7 +433,8 @@ fn load_json(path: &Path, object: f64) -> Result<(), f64> {
     Ok(())
 }
 
-fn error_value(code: &str, message: String) -> f64 {
+/// The error object a failed `require` or `import` throws.
+pub(super) fn error_value(code: &str, message: String) -> f64 {
     let object = new_object();
     define_property(object, "name", tagged_string(JsString::from("Error")));
     define_property(object, "code", tagged_string(JsString::from(code)));
@@ -430,7 +448,7 @@ fn error_value(code: &str, message: String) -> f64 {
 
 /// The text an uncaught exception is reported as: `name: message` for the error
 /// objects `require` raises, and the ordinary string form for anything else.
-fn exception_text(value: f64) -> String {
+pub(super) fn exception_text(value: f64) -> String {
     if object_pointer(value).is_some() {
         let message = get_property(value, "message");
         if is_string(message) {
@@ -486,6 +504,11 @@ pub fn inspect(value: f64) -> String {
 // ---------------------------------------------------------------------------
 // JSON modules
 // ---------------------------------------------------------------------------
+
+/// Parses `text` as a JSON value, as a JSON module's exports.
+pub(super) fn parse_json(text: &str) -> Result<f64, String> {
+    json::parse(text)
+}
 
 mod json {
     use sealion_string::JsString;

@@ -516,6 +516,17 @@ fn own_keys(object: &JsObject) -> Vec<JsString> {
     keys
 }
 
+/// The own enumerable string keys of `value`, empty when it is not an object.
+pub(super) fn own_names(value: f64) -> Vec<JsString> {
+    with_object(value, |object| own_keys(object)).unwrap_or_default()
+}
+
+/// The own value of `key`, or nothing when `value` is not an object or has no
+/// such property.
+pub(super) fn own_get(value: f64, key: &JsString) -> Option<f64> {
+    with_object(value, |object| object.get_named(key))?
+}
+
 /// Runs `f` with the `ToPropertyKey` form of `key`, borrowing the string when
 /// the value already is one and converting a temporary otherwise.
 fn with_property_key<R>(key: f64, f: impl FnOnce(&JsString) -> R) -> R {

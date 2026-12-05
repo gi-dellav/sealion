@@ -265,6 +265,9 @@ pub(super) fn load_var(
     Ok(value)
 }
 
+/// Stores `value` into `name`, and publishes it when `name` is an exported
+/// module binding: every store to an exported binding writes the namespace too,
+/// which is what keeps an importer's view live.
 pub(super) fn store_var(
     builder: &mut FunctionBuilder,
     ctx: &CodegenCtx<'_>,
@@ -273,5 +276,5 @@ pub(super) fn store_var(
 ) -> Result<(), Error> {
     let place = place(builder, ctx, name)?;
     store_place(builder, place, value);
-    Ok(())
+    super::esm::sync_export(builder, ctx, name, value)
 }

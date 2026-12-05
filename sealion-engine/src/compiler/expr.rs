@@ -146,6 +146,13 @@ pub(super) fn compile_expr<'a>(
         Expression::ThisExpression(_) => load_var(builder, ctx, "this"),
         Expression::Identifier(id) => {
             let name = id.name.as_str();
+            // An imported binding has no value of its own: every load reads the
+            // name out of the namespace its declaration imported, which is what
+            // makes the binding live.
+            if let Some(import) = ctx.program.import_binding(ctx.scope, name) {
+                let namespace = load_var(builder, ctx, import.namespace)?;
+                return super::esm::namespace_read(builder, ctx, namespace, import.name);
+            }
             if is_free_global(ctx, name) {
                 if ctx.builtins.is_undefined(name) {
                     return Ok(value::undefined(builder));
@@ -1030,6 +1037,7 @@ fn compile_variable_assign<'a>(
         builder.switch_to_block(rhs_block);
         let rhs = compile_expr(builder, ctx, flow, &assign.right)?;
         store_place(builder, place, rhs);
+        super::esm::sync_export(builder, ctx, name, rhs)?;
         builder.def_var(result_var, rhs);
         builder.ins().jump(join_block, &[]);
 
@@ -1044,6 +1052,7 @@ fn compile_variable_assign<'a>(
             check_tdz(builder, current);
         }
         store_place(builder, place, rhs);
+        super::esm::sync_export(builder, ctx, name, rhs)?;
         return Ok(rhs);
     }
 
@@ -1082,6 +1091,7 @@ fn compile_variable_assign<'a>(
         )
     };
     store_place(builder, place, value);
+    super::esm::sync_export(builder, ctx, name, value)?;
     Ok(value)
 }
 

@@ -1,28 +1,45 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use oxc_ast::ast::{
-    AssignmentTarget, BindingPattern, CatchClause, ChainElement, Class, ClassElement, Expression,
-    ForStatement, ForStatementInit, ForStatementLeft, FormalParameters, Function,
-    MethodDefinitionKind, ObjectPropertyKind, PropertyKey, SimpleAssignmentTarget, Statement,
-    UnaryOperator, VariableDeclaration, VariableDeclarationKind,
+    AssignmentTarget, BindingPattern, CatchClause, ChainElement, Class, ClassElement, Declaration,
+    ExportDefaultDeclarationKind, Expression, ForStatement, ForStatementInit, ForStatementLeft,
+    FormalParameters, Function, ImportDeclaration, ImportDeclarationSpecifier,
+    MethodDefinitionKind, ModuleExportName, ObjectPropertyKind, PropertyKey,
+    SimpleAssignmentTarget, Statement, UnaryOperator, VariableDeclaration, VariableDeclarationKind,
 };
 
 use crate::Error;
 
 use super::{
-    ClassMethodPlan, ClassPlan, FunctionBodyPlan, FunctionPlan, ParamPlan, Program, ScopeId,
+    ANONYMOUS_MODULE, ClassMethodPlan, ClassPlan, DEFAULT_BINDING, FunctionBodyPlan, FunctionPlan,
+    ImportBinding, ImportKind, ImportRequest, NAMESPACE_BINDING, ParamPlan, Program, ScopeId,
     ScopePlan, SuperHome, node_key,
 };
 
 pub fn build_program_plan<'a>(
     program: &'a oxc_ast::ast::Program<'a>,
+    esm: bool,
+    module_path: Option<&str>,
 ) -> Result<Program<'a>, Error> {
+    // The plans borrow the parsed tree, so the options a program needs are
+    // interned here and then live as long as the AST.
+    let module_path: Option<&'a str> = esm.then(|| intern(module_path.unwrap_or(ANONYMOUS_MODULE)));
+    let module_dir: Option<&'a str> = module_path.map(|path| {
+        let dir = dir_name(Path::new(path)).to_string_lossy().into_owned();
+        intern(&dir)
+    });
     let mut planner = Planner {
         functions: Vec::new(),
         scopes: Vec::new(),
         classes: HashMap::new(),
         strings: Vec::new(),
         seen_strings: HashSet::new(),
+        exports: HashMap::new(),
+        imports: HashMap::new(),
+        requests: HashMap::new(),
     };
     planner.build_function_plan(
         None,
@@ -33,6 +50,16 @@ pub fn build_program_plan<'a>(
         false,
         None,
     )?;
+    if module_path.is_some() {
+        let scope = planner.functions[0].root_scope;
+        planner.add_binding(scope, NAMESPACE_BINDING);
+    }
+
+    if let Some(path) = module_path {
+        planner.add_string(path.to_string());
+        planner.add_string(module_dir.unwrap_or("").to_string());
+        planner.add_module_strings();
+    }
 
     let mut program = Program {
         functions: planner.functions,
@@ -41,11 +68,25 @@ pub fn build_program_plan<'a>(
         direct_calls: Default::default(),
         no_tdz: HashSet::new(),
         classes: planner.classes,
+        module_path,
+        module_dir,
+        exports: planner.exports,
+        imports: planner.imports,
+        requests: planner.requests,
     };
     let (direct_calls, no_tdz) = super::calls::analyze(&program);
     program.direct_calls = direct_calls;
     program.no_tdz = no_tdz;
     Ok(program)
+}
+
+/// A name that has to outlive the parse: hidden bindings and the module path.
+fn intern(text: &str) -> &'static str {
+    Box::leak(text.to_string().into_boxed_str())
+}
+
+fn dir_name(path: &Path) -> &Path {
+    path.parent().unwrap_or(Path::new(""))
 }
 
 struct Planner<'a> {
@@ -54,6 +95,9 @@ struct Planner<'a> {
     classes: HashMap<usize, ClassPlan<'a>>,
     strings: Vec<String>,
     seen_strings: HashSet<String>,
+    exports: HashMap<&'a str, Vec<&'a str>>,
+    imports: HashMap<&'a str, ImportBinding<'a>>,
+    requests: HashMap<usize, ImportRequest<'a>>,
 }
 
 impl<'a> Planner<'a> {
@@ -244,16 +288,10 @@ impl<'a> Planner<'a> {
                 self.scan_block(plan_id, scope, block)?;
             }
             Statement::VariableDeclaration(decl) => {
-                if decl.kind == VariableDeclarationKind::Var {
-                    let root = self.root_scope(plan_id);
-                    self.add_variables(root, decl)?;
-                } else {
-                    self.add_variables(scope, decl)?;
-                }
-                self.scan_initializers(plan_id, scope, decl)?;
+                self.scan_variable_declaration(plan_id, scope, decl)?;
             }
             Statement::FunctionDeclaration(func) => {
-                self.add_function_declaration(plan_id, func)?;
+                self.add_function_declaration(plan_id, func, None)?;
             }
             Statement::ExpressionStatement(expr) => {
                 self.scan_expression(plan_id, scope, &expr.expression)?;
@@ -298,12 +336,77 @@ impl<'a> Planner<'a> {
                 )?
             }
             Statement::ClassDeclaration(class) => {
-                if let Some(id) = &class.id {
-                    let name = id.name.as_str();
-                    self.add_binding(scope, name);
-                    self.scopes[scope.0].consts.insert(name);
+                self.scan_class_declaration(plan_id, scope, class)?;
+            }
+            Statement::ImportDeclaration(decl) => {
+                self.scan_import_declaration(scope, decl)?;
+            }
+            Statement::ExportDeclaration(decl) => match &decl.declaration {
+                Declaration::VariableDeclaration(var) => {
+                    self.scan_variable_declaration(plan_id, scope, var)?;
+                    for name in declared_names(var)? {
+                        self.add_export(name, name);
+                    }
                 }
-                self.scan_class(plan_id, scope, class)?;
+                Declaration::FunctionDeclaration(func) => {
+                    let name = function_name(func)?;
+                    self.add_function_declaration(plan_id, func, None)?;
+                    self.add_export(name, name);
+                }
+                Declaration::ClassDeclaration(class) => {
+                    let name = class_name(class)?;
+                    self.scan_class_declaration(plan_id, scope, class)?;
+                    self.add_export(name, name);
+                }
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "export of this declaration is not supported: {other:?}"
+                    )));
+                }
+            },
+            Statement::ExportNamedDeclaration(decl) => {
+                for specifier in &decl.specifiers {
+                    let local = export_name(&specifier.local)?;
+                    let exported = export_name(&specifier.exported)?;
+                    self.add_export(local, exported);
+                }
+            }
+            Statement::ExportFromDeclaration(decl) => {
+                let namespace = self.new_request();
+                self.add_binding(scope, namespace);
+                let mut pairs = Vec::with_capacity(decl.specifiers.len());
+                for specifier in &decl.specifiers {
+                    let local = export_name(&specifier.local)?;
+                    let exported = export_name(&specifier.exported)?;
+                    pairs.push((local, exported));
+                }
+                self.requests.insert(
+                    node_key(&**decl),
+                    ImportRequest {
+                        specifier: decl.source.value.display().to_string(),
+                        namespace,
+                        kind: ImportKind::Reexports(pairs),
+                    },
+                );
+            }
+            Statement::ExportAllDeclaration(decl) => {
+                let namespace = self.new_request();
+                self.add_binding(scope, namespace);
+                let kind = match &decl.exported {
+                    Some(name) => ImportKind::NamespaceAs(export_name(name)?),
+                    None => ImportKind::All,
+                };
+                self.requests.insert(
+                    node_key(&**decl),
+                    ImportRequest {
+                        specifier: decl.source.value.display().to_string(),
+                        namespace,
+                        kind,
+                    },
+                );
+            }
+            Statement::ExportDefaultDeclaration(decl) => {
+                self.scan_default_export(plan_id, scope, decl)?;
             }
             Statement::SwitchStatement(switch_stmt) => {
                 let switch_scope = self.new_scope(plan_id, Some(scope));
@@ -351,6 +454,177 @@ impl<'a> Planner<'a> {
                 return Err(Error::Unsupported(format!(
                     "statement not supported: {other:?}"
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_variable_declaration(
+        &mut self,
+        plan_id: usize,
+        scope: ScopeId,
+        decl: &'a VariableDeclaration<'a>,
+    ) -> Result<(), Error> {
+        if decl.kind == VariableDeclarationKind::Var {
+            let root = self.root_scope(plan_id);
+            self.add_variables(root, decl)?;
+        } else {
+            self.add_variables(scope, decl)?;
+        }
+        self.scan_initializers(plan_id, scope, decl)
+    }
+
+    fn scan_class_declaration(
+        &mut self,
+        plan_id: usize,
+        scope: ScopeId,
+        class: &'a Class<'a>,
+    ) -> Result<(), Error> {
+        if let Some(id) = &class.id {
+            let name = id.name.as_str();
+            self.add_binding(scope, name);
+            self.scopes[scope.0].consts.insert(name);
+        }
+        self.scan_class(plan_id, scope, class)
+    }
+
+    /// Adds the strings the module statements use as property keys, so that the
+    /// literal data exists for the namespace reads and writes they compile to.
+    fn add_module_strings(&mut self) {
+        let mut texts: Vec<String> = Vec::new();
+        for names in self.exports.values() {
+            texts.extend(names.iter().map(|name| (*name).to_string()));
+        }
+        for import in self.imports.values() {
+            texts.push(import.name.to_string());
+        }
+        for request in self.requests.values() {
+            texts.push(request.specifier.clone());
+            match &request.kind {
+                ImportKind::Import(_) | ImportKind::All => {}
+                ImportKind::Reexports(pairs) => {
+                    for (source, exported) in pairs {
+                        texts.push((*source).to_string());
+                        texts.push((*exported).to_string());
+                    }
+                }
+                ImportKind::NamespaceAs(name) => texts.push((*name).to_string()),
+            }
+        }
+        for text in texts {
+            self.add_string(text);
+        }
+    }
+
+    /// Records that stores to `local` must also write the name `exported`.
+    fn add_export(&mut self, local: &'a str, exported: &'a str) {
+        let names = self.exports.entry(local).or_default();
+        if !names.contains(&exported) {
+            names.push(exported);
+        }
+    }
+
+    /// The hidden module-scope binding the next module statement loads into.
+    fn new_request(&mut self) -> &'a str {
+        intern(&format!("__sealion_import_{}", self.requests.len()))
+    }
+
+    fn scan_import_declaration(
+        &mut self,
+        scope: ScopeId,
+        decl: &'a ImportDeclaration<'a>,
+    ) -> Result<(), Error> {
+        let namespace = self.new_request();
+        self.add_binding(scope, namespace);
+        let mut locals = Vec::new();
+        if let Some(specifiers) = &decl.specifiers {
+            for specifier in specifiers {
+                match specifier {
+                    ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
+                        let local = specifier.local.name.as_str();
+                        let imported = export_name(&specifier.imported)?;
+                        self.add_import_binding(scope, local, namespace, imported);
+                    }
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
+                        let local = specifier.local.name.as_str();
+                        self.add_import_binding(scope, local, namespace, "default");
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
+                        let local = specifier.local.name.as_str();
+                        self.add_binding(scope, local);
+                        self.scopes[scope.0].consts.insert(local);
+                        locals.push(local);
+                    }
+                }
+            }
+        }
+        self.requests.insert(
+            node_key(decl),
+            ImportRequest {
+                specifier: decl.source.value.display().to_string(),
+                namespace,
+                kind: ImportKind::Import(locals),
+            },
+        );
+        Ok(())
+    }
+
+    /// A named import is a constant whose every load reads the namespace.
+    fn add_import_binding(
+        &mut self,
+        scope: ScopeId,
+        local: &'a str,
+        namespace: &'a str,
+        name: &'a str,
+    ) {
+        self.add_binding(scope, local);
+        self.scopes[scope.0].consts.insert(local);
+        self.imports
+            .insert(local, ImportBinding { namespace, name });
+    }
+
+    fn scan_default_export(
+        &mut self,
+        plan_id: usize,
+        scope: ScopeId,
+        decl: &'a oxc_ast::ast::ExportDefaultDeclaration<'a>,
+    ) -> Result<(), Error> {
+        match &decl.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                let named = func.id.is_some();
+                let name = match &func.id {
+                    Some(id) => id.name.as_str(),
+                    None => DEFAULT_BINDING,
+                };
+                let override_name = (!named).then_some(DEFAULT_BINDING);
+                self.add_function_declaration(plan_id, func, override_name)?;
+                self.add_export(name, "default");
+            }
+            ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                let name = match &class.id {
+                    Some(id) => {
+                        let name = id.name.as_str();
+                        self.scan_class_declaration(plan_id, scope, class)?;
+                        name
+                    }
+                    None => {
+                        self.add_binding(scope, DEFAULT_BINDING);
+                        self.scopes[scope.0].consts.insert(DEFAULT_BINDING);
+                        self.scan_class(plan_id, scope, class)?;
+                        DEFAULT_BINDING
+                    }
+                };
+                self.add_export(name, "default");
+            }
+            other => {
+                let expression = other.as_expression().ok_or_else(|| {
+                    Error::Unsupported("this default export is not supported".to_string())
+                })?;
+                // `export default <expression>` evaluates in place and is bound
+                // like a `var`: only one default export can exist per module.
+                self.add_binding(scope, DEFAULT_BINDING);
+                self.scan_expression(plan_id, scope, expression)?;
+                self.add_export(DEFAULT_BINDING, "default");
             }
         }
         Ok(())
@@ -659,12 +933,12 @@ impl<'a> Planner<'a> {
         &mut self,
         plan_id: usize,
         func: &'a Function<'a>,
+        override_name: Option<&'a str>,
     ) -> Result<(), Error> {
-        let id = func
-            .id
-            .as_ref()
-            .ok_or_else(|| Error::Unsupported("function declaration without a name".to_string()))?;
-        let name = id.name.as_str();
+        let name = match override_name {
+            Some(name) => name,
+            None => function_name(func)?,
+        };
         let root = self.root_scope(plan_id);
         self.add_binding(root, name);
 
@@ -924,4 +1198,244 @@ fn collect_params<'a>(params: &'a FormalParameters<'a>) -> Result<Vec<ParamPlan<
         });
     }
     Ok(out)
+}
+
+/// The name a function declaration binds, or an error for an anonymous one.
+fn function_name<'a>(func: &'a Function<'a>) -> Result<&'a str, Error> {
+    func.id
+        .as_ref()
+        .map(|id| id.name.as_str())
+        .ok_or_else(|| Error::Unsupported("function declaration without a name".to_string()))
+}
+
+/// The name a class declaration binds, or an error for an anonymous one.
+fn class_name<'a>(class: &'a Class<'a>) -> Result<&'a str, Error> {
+    class
+        .id
+        .as_ref()
+        .map(|id| id.name.as_str())
+        .ok_or_else(|| Error::Unsupported("class declaration without a name".to_string()))
+}
+
+/// The names a `var`/`let`/`const` declaration binds.
+fn declared_names<'a>(decl: &'a VariableDeclaration<'a>) -> Result<Vec<&'a str>, Error> {
+    let mut names = Vec::with_capacity(decl.declarations.len());
+    for declarator in &decl.declarations {
+        let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+            return Err(Error::Unsupported(
+                "destructuring bindings are not supported".to_string(),
+            ));
+        };
+        names.push(id.name.as_str());
+    }
+    Ok(names)
+}
+
+/// The name an import or export names a binding by.
+fn export_name<'a>(name: &'a ModuleExportName<'a>) -> Result<&'a str, Error> {
+    match name {
+        ModuleExportName::IdentifierName(id) => Ok(id.name.as_str()),
+        ModuleExportName::IdentifierReference(id) => Ok(id.name.as_str()),
+        ModuleExportName::StringLiteral(lit) => Ok(intern(&lit.value.display().to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    use super::build_program_plan;
+    use crate::plan::{DEFAULT_BINDING, ImportKind, ImportRequest, NAMESPACE_BINDING, Program};
+
+    /// Plans `source` as the module `/tmp/dir/mod.mjs`.
+    fn with_plan<R>(source: &str, f: impl FnOnce(&Program<'_>) -> R) -> R {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let program = build_program_plan(&parsed.program, true, Some("/tmp/dir/mod.mjs"))
+            .expect("plan failed");
+        f(&program)
+    }
+
+    fn request<'a>(program: &'a Program<'a>) -> &'a ImportRequest<'a> {
+        let mut requests: Vec<&'a ImportRequest<'a>> = program.requests.values().collect();
+        assert_eq!(requests.len(), 1);
+        requests.pop().unwrap()
+    }
+
+    #[test]
+    fn a_module_keeps_its_path_and_directory() {
+        with_plan("export const a = 1;", |program| {
+            assert_eq!(program.module_path, Some("/tmp/dir/mod.mjs"));
+            assert_eq!(program.module_dir, Some("/tmp/dir"));
+        });
+    }
+
+    #[test]
+    fn a_script_has_no_module_state() {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, "var a = 1;", SourceType::script()).parse();
+        let program = build_program_plan(&parsed.program, false, Some("/tmp/dir/mod.mjs")).unwrap();
+        assert_eq!(program.module_path, None);
+        assert!(program.exports.is_empty());
+        assert!(program.imports.is_empty());
+        assert!(program.requests.is_empty());
+        let scope = program.scope(program.module_scope());
+        assert!(!scope.bindings.contains_key(NAMESPACE_BINDING));
+    }
+
+    #[test]
+    fn a_module_binds_its_namespace() {
+        with_plan("export const a = 1;", |program| {
+            let scope = program.scope(program.module_scope());
+            assert!(scope.bindings.contains_key(NAMESPACE_BINDING));
+        });
+    }
+
+    #[test]
+    fn a_declaration_export_records_the_local_name() {
+        with_plan("export const a = 1;", |program| {
+            assert_eq!(program.exports.get("a"), Some(&vec!["a"]));
+        });
+    }
+
+    #[test]
+    fn an_aliased_export_records_both_names() {
+        with_plan(
+            "const local = 1;\nexport { local, local as alias };",
+            |program| {
+                assert_eq!(program.exports.get("local"), Some(&vec!["local", "alias"]));
+            },
+        );
+    }
+
+    #[test]
+    fn an_exported_function_and_class_are_recorded() {
+        with_plan("export function f() {}\nexport class C {}", |program| {
+            assert_eq!(program.exports.get("f"), Some(&vec!["f"]));
+            assert_eq!(program.exports.get("C"), Some(&vec!["C"]));
+        });
+    }
+
+    #[test]
+    fn a_default_expression_export_uses_the_default_binding() {
+        with_plan("export default 41 + 1;", |program| {
+            assert_eq!(program.exports.get(DEFAULT_BINDING), Some(&vec!["default"]));
+        });
+    }
+
+    #[test]
+    fn a_named_default_function_exports_its_own_name() {
+        with_plan("export default function named() {}", |program| {
+            assert_eq!(program.exports.get("named"), Some(&vec!["default"]));
+        });
+    }
+
+    #[test]
+    fn an_anonymous_default_declaration_uses_the_default_binding() {
+        with_plan("export default function () {}", |program| {
+            assert_eq!(program.exports.get(DEFAULT_BINDING), Some(&vec!["default"]));
+        });
+    }
+
+    #[test]
+    fn a_named_import_is_a_constant_read_through() {
+        with_plan("import { x as y } from './m.mjs';", |program| {
+            let import = program.imports.get("y").expect("missing import");
+            assert_eq!(import.name, "x");
+            let scope = program.scope(program.module_scope());
+            assert!(scope.consts.contains("y"));
+            assert!(scope.bindings.contains_key(import.namespace));
+        });
+    }
+
+    #[test]
+    fn a_default_import_reads_the_default_name() {
+        with_plan("import d from './m.mjs';", |program| {
+            assert_eq!(program.imports.get("d").unwrap().name, "default");
+        });
+    }
+
+    #[test]
+    fn a_namespace_import_is_a_plain_binding() {
+        with_plan("import * as ns from './m.mjs';", |program| {
+            assert!(!program.imports.contains_key("ns"));
+            let scope = program.scope(program.module_scope());
+            assert!(scope.consts.contains("ns"));
+            match &request(program).kind {
+                ImportKind::Import(locals) => assert_eq!(locals.as_slice(), &["ns"]),
+                other => panic!("unexpected kind: {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn a_side_effect_import_binds_nothing() {
+        with_plan("import './m.mjs';", |program| {
+            assert!(program.imports.is_empty());
+            match &request(program).kind {
+                ImportKind::Import(locals) => assert!(locals.is_empty()),
+                other => panic!("unexpected kind: {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn a_re_export_records_its_pairs() {
+        with_plan(
+            "export { a as b } from './m.mjs';",
+            |program| match &request(program).kind {
+                ImportKind::Reexports(pairs) => {
+                    assert_eq!(pairs.as_slice(), &[("a", "b")]);
+                }
+                other => panic!("unexpected kind: {other:?}"),
+            },
+        );
+    }
+
+    #[test]
+    fn export_star_records_all_and_its_named_form() {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, "export * from './m.mjs';", SourceType::mjs()).parse();
+        let program = build_program_plan(&parsed.program, true, Some("/tmp/mod.mjs")).unwrap();
+        assert!(matches!(request(&program).kind, ImportKind::All));
+
+        let allocator = Allocator::default();
+        let parsed = Parser::new(
+            &allocator,
+            "export * as ns from './m.mjs';",
+            SourceType::mjs(),
+        )
+        .parse();
+        let program = build_program_plan(&parsed.program, true, Some("/tmp/mod.mjs")).unwrap();
+        match &request(&program).kind {
+            ImportKind::NamespaceAs(name) => assert_eq!(name.to_string(), "ns"),
+            other => panic!("unexpected kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn module_statements_register_their_strings() {
+        with_plan(
+            "import { x } from './m.mjs';\nexport const y = x;",
+            |program| {
+                for text in ["/tmp/dir/mod.mjs", "/tmp/dir", "./m.mjs", "x", "y"] {
+                    assert!(
+                        program.strings.iter().any(|string| string == text),
+                        "missing string literal {text:?}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn an_anonymous_module_gets_the_anonymous_path() {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, "export const a = 1;", SourceType::mjs()).parse();
+        let program = build_program_plan(&parsed.program, true, None).unwrap();
+        assert_eq!(program.module_path, Some(crate::plan::ANONYMOUS_MODULE));
+    }
 }

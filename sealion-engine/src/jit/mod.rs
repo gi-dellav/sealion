@@ -19,6 +19,8 @@ mod dates;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod errors;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod esm;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod functions;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod iter;

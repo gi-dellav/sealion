@@ -35,7 +35,8 @@ Supported:
 | Errors | a failed `require` throws a catchable object with `code`, `name`, `message` |
 
 Not supported: built-in ("core") modules such as `fs`, `path` or `assert` (see
-§10), file URLs (`file://`), `.mjs`/ES modules, `require.resolve`,
+§10), file URLs (`file://`), `.mjs`/ES modules (see
+[`IMPORT_EXPORT.md`](IMPORT_EXPORT.md)), `require.resolve`,
 `require.cache`, `require.main`, `module.loaded`, `module.parent`,
 `module.require`, `module.paths`, `NODE_PATH`, package `exports`/`imports` maps,
 conditional `main`, and resolution through `.node` native addons.
@@ -336,6 +337,8 @@ builds the module's exports from host helpers — before the ancestor walk. None
 are implemented yet, so `require('fs')` currently raises `MODULE_NOT_FOUND`;
 implementing them is the `0.11.0 (NodeJS modules)` roadmap item.
 
-**ES modules.** `import`/`export` need a real module record, linking and live
-bindings, which this wrapper-based design cannot express. `require` is the
-CommonJS half of the roadmap's `0.9.0`; ES modules are a separate design.
+**ES modules.** `import`/`export` need a module record, linking and live
+bindings, which this wrapper-based design cannot express — they are lowered
+directly by the compiler instead. See
+[`IMPORT_EXPORT.md`](IMPORT_EXPORT.md); resolution is shared, so
+`require::resolve_with` is the seam between the two module systems.

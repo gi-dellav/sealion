@@ -188,6 +188,23 @@ pub(super) fn compile_statement<'a>(
             })
         }
         Statement::TryStatement(try_stmt) => compile_try(builder, ctx, try_stmt, flow),
+        Statement::ImportDeclaration(decl) => {
+            super::esm::compile_module_request(builder, ctx, flow, node_key(&**decl))
+        }
+        Statement::ExportFromDeclaration(decl) => {
+            super::esm::compile_module_request(builder, ctx, flow, node_key(&**decl))
+        }
+        Statement::ExportAllDeclaration(decl) => {
+            super::esm::compile_module_request(builder, ctx, flow, node_key(&**decl))
+        }
+        Statement::ExportDeclaration(decl) => {
+            super::esm::compile_exported_declaration(builder, ctx, flow, &decl.declaration)
+        }
+        // `export { a, b as c }` only records aliases while planning.
+        Statement::ExportNamedDeclaration(_) => Ok(StmtOutcome::default()),
+        Statement::ExportDefaultDeclaration(decl) => {
+            super::esm::compile_export_default(builder, ctx, flow, decl)
+        }
         other => Err(Error::Unsupported(format!(
             "statement not supported: {other:?}"
         ))),

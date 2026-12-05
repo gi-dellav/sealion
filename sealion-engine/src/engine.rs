@@ -178,18 +178,41 @@ impl Engine {
 
     /// Compile for the in-process runtime, preferring the static value model
     /// and falling back to the dynamic runtime only when the source needs it.
+    ///
+    /// A source that does not parse as a script is retried as an ES module, so a
+    /// `.js` file that uses `import`/`export` needs no configuration. The ladder
+    /// is script+static, script+dynamic, module+static, module+dynamic; a file
+    /// that parses as a script never reaches the module rungs.
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     fn compile_runtime_module(
         &self,
         source: &str,
         options: &CompileOptions,
     ) -> Result<IrModule, Error> {
-        match self.compile_with_options_internal(source, options, true, false) {
-            Err(Error::Unsupported(message)) if needs_dynamic_runtime(&message) => {
-                self.compile_with_options_internal(source, options, true, true)
-            }
-            result => result,
+        let mut attempts = vec![options.clone()];
+        if !options.esm {
+            let mut module = options.clone();
+            module.esm = true;
+            attempts.push(module);
         }
+        let mut first_error = None;
+        for attempt in attempts {
+            for dynamic in [false, true] {
+                match self.compile_with_options_internal(source, &attempt, true, dynamic) {
+                    Ok(ir) => return Ok(ir),
+                    Err(Error::Unsupported(message))
+                        if !dynamic && needs_dynamic_runtime(&message) => {}
+                    Err(error) => {
+                        if attempt.esm == options.esm {
+                            first_error.get_or_insert(error);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Err(first_error
+            .unwrap_or_else(|| Error::Codegen("compilation produced no diagnostic".to_string())))
     }
 
     fn compile_with_options_internal(
@@ -209,6 +232,8 @@ impl Engine {
         let allocator = Allocator::default();
         let source_type = if options.typescript {
             SourceType::ts()
+        } else if options.esm {
+            SourceType::mjs()
         } else {
             SourceType::script()
         };
@@ -252,7 +277,7 @@ impl Engine {
             }
         }
 
-        let program = build_program_plan(&program)?;
+        let program = build_program_plan(&program, options.esm, options.module_path.as_deref())?;
 
         let target = match &options.target {
             Some(target) => Triple::from_str(target)

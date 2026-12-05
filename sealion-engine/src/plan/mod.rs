@@ -148,6 +148,17 @@ pub struct Program<'a> {
     pub no_tdz: HashSet<(ScopeId, usize)>,
     /// Lowered class nodes, keyed by the address of the `Class` node.
     pub classes: HashMap<usize, ClassPlan<'a>>,
+    /// The canonical path of an ES module, `None` for a script.
+    pub module_path: Option<&'a str>,
+    /// The directory that path sits in: the base every specifier resolves from.
+    pub module_dir: Option<&'a str>,
+    /// Module-level bindings that are exported, and the names they are exported
+    /// by. Every store to one of them also writes the namespace.
+    pub exports: HashMap<&'a str, Vec<&'a str>>,
+    /// Module-level bindings that are imported, and where a load reads them.
+    pub imports: HashMap<&'a str, ImportBinding<'a>>,
+    /// The namespace each module statement loads, keyed by the node's address.
+    pub requests: HashMap<usize, ImportRequest<'a>>,
 }
 
 impl<'a> Program<'a> {
@@ -158,6 +169,71 @@ impl<'a> Program<'a> {
     pub fn function(&self, id: usize) -> &FunctionPlan<'a> {
         &self.functions[id]
     }
+
+    /// The scope every module binding belongs to: the script's root scope.
+    pub fn module_scope(&self) -> ScopeId {
+        self.functions[0].root_scope
+    }
+
+    /// The exported names a store to `name` must also write, if `name` resolves
+    /// to a module-level binding from `start`.
+    pub fn exported_names(&self, start: ScopeId, name: &str) -> Option<&Vec<&'a str>> {
+        if self.exports.is_empty() || resolve_binding(self, start, name)?.0 != self.module_scope() {
+            return None;
+        }
+        self.exports.get(name)
+    }
+
+    /// Where a load of `name` from `start` reads an imported binding from.
+    pub fn import_binding(&self, start: ScopeId, name: &str) -> Option<&ImportBinding<'a>> {
+        if self.imports.is_empty() || resolve_binding(self, start, name)?.0 != self.module_scope() {
+            return None;
+        }
+        self.imports.get(name)
+    }
+}
+
+/// The path an anonymous module — one compiled with `esm` but no
+/// `module_path` — is cached under.
+pub const ANONYMOUS_MODULE: &str = "<anonymous>";
+
+/// The module-scope binding an ES module keeps its namespace object in.
+pub const NAMESPACE_BINDING: &str = "__sealion_namespace";
+/// The module-scope binding an `export default` value or declaration is kept in.
+pub const DEFAULT_BINDING: &str = "__sealion_default";
+
+/// A named import: the local binding holds no value of its own, every load reads
+/// the imported name out of the namespace its declaration imported.
+#[derive(Debug, Clone, Copy)]
+pub struct ImportBinding<'a> {
+    /// The hidden module-scope binding holding the namespace object.
+    pub namespace: &'a str,
+    /// The name the namespace is read by.
+    pub name: &'a str,
+}
+
+/// What a module statement does with the namespace it imports.
+#[derive(Debug, Clone)]
+pub enum ImportKind<'a> {
+    /// `import ...` and `import "./x"`: store the namespace, and bind the locals
+    /// of the `import * as ns` specifiers to it.
+    Import(Vec<&'a str>),
+    /// `export { a as b } from "./x"`: copy each source name to an exported name.
+    Reexports(Vec<(&'a str, &'a str)>),
+    /// `export * from "./x"`.
+    All,
+    /// `export * as name from "./x"`: export the namespace under one name.
+    NamespaceAs(&'a str),
+}
+
+/// One `import`/`export ... from` statement: the specifier it loads and what it
+/// does with the namespace the loader returns.
+#[derive(Debug, Clone)]
+pub struct ImportRequest<'a> {
+    pub specifier: String,
+    /// The hidden module-scope binding the namespace is stored in.
+    pub namespace: &'a str,
+    pub kind: ImportKind<'a>,
 }
 
 /// Stable identity for an AST node: the plans borrow the parsed tree, so node

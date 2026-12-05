@@ -531,3 +531,93 @@ fn reuses_the_artifact_cache_for_module_entries() {
         .count();
     assert_eq!(artifacts, 1);
 }
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runs_an_mjs_entry_module() {
+    let project = Project::new("esm_entry");
+    project.write("dep.mjs", "export const answer = 42;");
+    let entry = project.write(
+        "main.mjs",
+        "import { answer } from './dep.mjs';\nconsole.log(answer);",
+    );
+    let output = Command::new(bin()).arg(&entry).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+}
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn an_mjs_entry_module_can_import_from_another_directory() {
+    let project = Project::new("esm_cwd");
+    project.write("lib/dep.mjs", "export const name = 'sealion';");
+    let entry = project.write(
+        "main.mjs",
+        "import { name } from './lib/dep.mjs';\nconsole.log(name);",
+    );
+    // Run from another working directory: resolution must not depend on it.
+    let output = Command::new(bin())
+        .current_dir(std::env::temp_dir())
+        .arg(&entry)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "sealion");
+}
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_js_entry_that_uses_module_syntax_runs_as_a_module() {
+    let project = Project::new("esm_js_entry");
+    project.write("dep.mjs", "export default 6;");
+    let entry = project.write(
+        "main.js",
+        "import six from './dep.mjs';\nconsole.log(six * 7);",
+    );
+    let output = Command::new(bin()).arg(&entry).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+}
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn an_unresolvable_import_fails_the_program() {
+    let project = Project::new("esm_missing");
+    let entry = project.write("main.mjs", "import './nope.mjs';");
+    let output = Command::new(bin()).arg(&entry).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Cannot find module"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn an_es_module_entry_exits_zero_despite_its_completion_value() {
+    let project = Project::new("esm_exit");
+    let entry = project.write("main.mjs", "export const a = 1;\n7;");
+    let status = Command::new(bin()).arg(&entry).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_aot_backend_rejects_es_modules() {
+    let project = Project::new("esm_aot");
+    project.write("dep.mjs", "export const a = 1;");
+    let entry = project.write("main.mjs", "import { a } from './dep.mjs';");
+    let output = Command::new(bin())
+        .arg("--output")
+        .arg(project.dir.join("program"))
+        .arg(&entry)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("dynamic runtime"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

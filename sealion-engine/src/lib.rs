@@ -226,7 +226,7 @@ pub use jit::JitProgram;
 #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
 pub use jit::{
     ARTIFACT_FORMAT_VERSION, BaseFixupRecord, EngineMetadata, FuncKey, FunctionInfo, FunctionLoc,
-    ImportRecord, METADATA_SCHEMA_VERSION, Module, ModuleInfo, require,
+    ImportRecord, METADATA_SCHEMA_VERSION, Module, ModuleInfo, esm, require,
 };
 
 #[cfg(feature = "jit")]
