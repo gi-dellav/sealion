@@ -57,8 +57,8 @@ pub(super) struct JsObject {
     pub(super) slots: Slots,
     pub(super) elements: Option<Vec<f64>>,
     /// `Some(..)` when this object is a `Map`: insertion-ordered key/value
-    /// pairs compared with SameValueZero.
-    pub(super) entries: Option<Vec<(f64, f64)>>,
+    /// pairs compared with SameValueZero, indexed by key.
+    pub(super) entries: Option<maps::MapEntries>,
     /// `Some(..)` when this object is a `Date`: the instant in milliseconds
     /// since the epoch, `NaN` when invalid (a "time value" in the spec).
     pub(super) date: Option<f64>,
@@ -166,6 +166,9 @@ pub(super) struct Shape {
     /// Layouts reachable by adding one property, memoised so that a constructor
     /// run in a loop reuses the same shape instead of creating a new one.
     transitions: Mutex<Vec<(JsString, *const Shape)>>,
+    /// Layouts reachable by removing one property, memoised for the same
+    /// reason: a `delete` in a loop rebuilds one layout, not one per call.
+    removals: Mutex<Vec<(JsString, *const Shape)>>,
 }
 
 // SAFETY: `names` and the transition list are only ever appended to, the
@@ -178,6 +181,7 @@ impl Shape {
         Box::into_raw(Box::new(Shape {
             names,
             transitions: Mutex::new(Vec::new()),
+            removals: Mutex::new(Vec::new()),
         }))
     }
 
@@ -203,15 +207,24 @@ impl Shape {
     }
 
     /// The shape of an object that no longer has `key`, with the later slots
-    /// shifted down. Deletes are rare, so the result is not memoised.
+    /// shifted down.
     fn without(&self, key: &JsString) -> *const Shape {
-        Shape::new(
+        let mut removals = self
+            .removals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&(_, next)) = removals.iter().find(|(name, _)| name == key) {
+            return next;
+        }
+        let next = Shape::new(
             self.names
                 .iter()
                 .filter(|name| *name != key)
                 .cloned()
                 .collect(),
-        )
+        );
+        removals.push((key.clone(), next));
+        next
     }
 }
 
@@ -373,7 +386,7 @@ pub(super) fn new_map() -> *mut JsObject {
         shape: empty_shape(),
         slots: Slots::EMPTY,
         elements: None,
-        entries: Some(Vec::new()),
+        entries: Some(maps::MapEntries::new()),
         date: None,
         prototype: Some(object_prototype()),
         owner: None,
@@ -932,12 +945,44 @@ extern "C" fn sealion_object_define_accessor(
     })
 }
 
-/// Records that `shape`/`index` answered `cache`'s site, so the compiled fast
-/// path can serve the next access with a pointer comparison.
-fn fill_cache(cache: *mut u64, shape: *const Shape, index: usize) {
+/// Bytes a named access site's cache gives one shape: the receiver shape and
+/// the slot index it served.
+pub(crate) const NAMED_CACHE_STRIDE: usize = 16;
+
+/// How many shapes a statically named access site remembers. One way is enough
+/// for a monomorphic loop but misses on every access to an object built in a
+/// different order, which is the cliff `perfbench/shapes` measures; eight ways
+/// cover a site that serves a handful of layouts, and a site still costs one
+/// comparison when it stays monomorphic.
+pub(crate) const NAMED_CACHE_WAYS: usize = 8;
+
+/// Reports that `shape`/`index` answered `cache`'s site, so that the compiled
+/// fast path can serve the next access with a pointer comparison.
+///
+/// A shape that is already cached has its slot index refreshed; otherwise the
+/// first free way is filled, and on a cache with every way taken the last one
+/// is replaced. Shapes are never null, so a zero way is a free one.
+fn fill_cache(cache: *mut u64, shape: *const Shape, index: usize, ways: usize) {
+    let wanted = shape as u64;
+    let mut empty = None;
+    for way in 0..ways {
+        let slot = unsafe { cache.add(way * 2) };
+        let stored = unsafe { *slot };
+        if stored == wanted {
+            unsafe { *slot.add(1) = index as u64 };
+            return;
+        }
+        if stored == 0 && empty.is_none() {
+            empty = Some(slot);
+        }
+    }
+    let slot = match empty {
+        Some(slot) => slot,
+        None => unsafe { cache.add((ways - 1) * 2) },
+    };
     unsafe {
-        *cache = shape as u64;
-        *cache.add(1) = index as u64;
+        *slot = wanted;
+        *slot.add(1) = index as u64;
     }
 }
 
@@ -970,7 +1015,7 @@ fn keyed_way(cache: *mut u64, key: f64) -> *mut u64 {
 /// fast path can check it.
 fn fill_keyed_cache(cache: *mut u64, shape: *const Shape, index: usize, key: f64) {
     let entry = keyed_way(cache, key);
-    fill_cache(entry, shape, index);
+    fill_cache(entry, shape, index, 1);
     unsafe { *entry.add(2) = key.to_bits() };
 }
 
@@ -1031,7 +1076,8 @@ fn fill_string_cache(cache: *mut u64, receiver: f64, method: f64) {
 /// own slot array, or on a string method, fills the cache; anything else (an
 /// array element, `length`, `size`, a prototype hit) leaves it alone, so the
 /// site keeps taking the slow path, which is always correct.
-extern "C" fn sealion_object_get_cached(object: f64, key: f64, cache: *mut u64) -> f64 {
+extern "C" fn sealion_object_get_cached(object: f64, key: f64, cache: *mut u64, ways: i64) -> f64 {
+    let ways = ways.clamp(1, NAMED_CACHE_WAYS as i64) as usize;
     if let Some(value) = numeric_element(object, key) {
         return value;
     }
@@ -1039,7 +1085,7 @@ extern "C" fn sealion_object_get_cached(object: f64, key: f64, cache: *mut u64) 
         if let Some(pointer) = object_pointer(object) {
             let receiver = unsafe { &*pointer };
             if let Some(index) = slot_index(receiver, key) {
-                fill_cache(cache, receiver.shape, index);
+                fill_cache(cache, receiver.shape, index, ways);
                 return receiver.slots.as_slice()[index];
             }
         } else if let Some(method) = super::strings::method_property(object, key) {
@@ -1051,7 +1097,14 @@ extern "C" fn sealion_object_get_cached(object: f64, key: f64, cache: *mut u64) 
 }
 
 /// `object[key] = value` for a statically named key, on an inline-cache miss.
-extern "C" fn sealion_object_set_cached(object: f64, key: f64, value: f64, cache: *mut u64) -> f64 {
+extern "C" fn sealion_object_set_cached(
+    object: f64,
+    key: f64,
+    value: f64,
+    cache: *mut u64,
+    ways: i64,
+) -> f64 {
+    let ways = ways.clamp(1, NAMED_CACHE_WAYS as i64) as usize;
     if set_numeric_element(object, key, value) {
         return value;
     }
@@ -1060,7 +1113,7 @@ extern "C" fn sealion_object_set_cached(object: f64, key: f64, value: f64, cache
         if let Some(pointer) = object_pointer(object) {
             let receiver = unsafe { &*pointer };
             if let Some(index) = slot_index(receiver, key) {
-                fill_cache(cache, receiver.shape, index);
+                fill_cache(cache, receiver.shape, index, ways);
             }
         }
         result

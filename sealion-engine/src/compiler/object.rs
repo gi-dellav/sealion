@@ -10,17 +10,18 @@
 //! prototype hit — falls back to the host helper, which refills the cache when
 //! the key is an own slot.
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    BlockArg, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value, types,
+    Block, BlockArg, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value, types,
 };
 use cranelift_frontend::FunctionBuilder;
-use cranelift_codegen::ir::condcodes::IntCC;
 use oxc_ast::ast::{ObjectExpression, ObjectPropertyKind, PropertyKey, PropertyKind};
 
 use super::expr::{compile_expr, compile_string_data};
 use super::flow::{emit_exception_check, raise_error};
 use super::lists;
 use super::{CodegenCtx, Flow, INLINE_CACHE_SIZE};
+use crate::jit::objects::NAMED_CACHE_STRIDE;
 use crate::jit::objects::{KEYED_CACHE_BYTES, KEYED_CACHE_PRIME, KEYED_CACHE_STRIDE};
 use crate::{Error, builtins::raise, value};
 
@@ -164,6 +165,43 @@ pub(super) fn static_key(
     compile_string_data(builder, ctx, name)
 }
 
+/// Emits the shape probe of a statically named access site: one comparison per
+/// way, branching to `fast` with the byte offset of the way that matched, and
+/// falling through to `slow` when none does. `fast` must have one `I64`
+/// parameter, appended here.
+///
+/// A monomorphic site compares once, because the way it filled is the first one
+/// probed; a site serving several layouts probes until it finds the one that
+/// matches, which is still far cheaper than the host call it replaces.
+fn emit_shape_probe(
+    builder: &mut FunctionBuilder,
+    shape: Value,
+    cache: Value,
+    ways: usize,
+    fast: Block,
+    slow: Block,
+) {
+    builder.append_block_param(fast, types::I64);
+    let mut checks = Vec::with_capacity(ways);
+    for _ in 0..ways {
+        checks.push(builder.create_block());
+    }
+    builder.ins().jump(checks[0], &[]);
+    for (way, check) in checks.iter().enumerate() {
+        builder.switch_to_block(*check);
+        let offset = (way * NAMED_CACHE_STRIDE) as i64;
+        let cached = builder
+            .ins()
+            .load(types::I64, MemFlags::new(), cache, offset as i32);
+        let same = builder.ins().icmp(IntCC::Equal, shape, cached);
+        let constant = builder.ins().iconst(types::I64, offset);
+        let miss = checks.get(way + 1).copied().unwrap_or(slow);
+        builder
+            .ins()
+            .brif(same, fast, &[BlockArg::Value(constant)], miss, &[]);
+    }
+}
+
 /// Reads `object.name`, where `name` is known at compile time.
 ///
 /// The fast path is a tag check, a shape comparison and two loads; a miss
@@ -176,7 +214,7 @@ pub(super) fn get_named<'a>(
     name: &str,
 ) -> Result<Value, Error> {
     let ops = ops(ctx)?;
-    let Some(cache) = ctx.inline_cache(builder) else {
+    let Some((cache, ways)) = ctx.named_inline_cache(builder) else {
         let key = static_key(builder, ctx, name)?;
         return get(builder, ctx, flow, object, key);
     };
@@ -219,10 +257,14 @@ pub(super) fn get_named<'a>(
 
         builder.switch_to_block(object_check);
         let is_object = value::is_object(builder, object);
-        builder.ins().brif(is_object, probe, &[], receiver_check, &[]);
+        builder
+            .ins()
+            .brif(is_object, probe, &[], receiver_check, &[]);
     } else {
         let is_object = value::is_object(builder, object);
-        builder.ins().brif(is_object, probe, &[], receiver_check, &[]);
+        builder
+            .ins()
+            .brif(is_object, probe, &[], receiver_check, &[]);
     }
 
     // A string resolves a method name from its kind's own table rather than
@@ -254,22 +296,18 @@ pub(super) fn get_named<'a>(
         pointer,
         value::OBJECT_SHAPE_OFFSET,
     );
-    let cached = builder.ins().load(types::I64, MemFlags::new(), cache, 0);
-    let hit = builder.ins().icmp(
-        cranelift_codegen::ir::condcodes::IntCC::Equal,
-        shape,
-        cached,
-    );
-    builder.ins().brif(hit, fast, &[], slow, &[]);
+    emit_shape_probe(builder, shape, cache, ways, fast, slow);
 
     builder.switch_to_block(fast);
+    let entry = builder.block_params(fast)[0];
+    let entry = builder.ins().iadd(cache, entry);
     let slots = builder.ins().load(
         types::I64,
         MemFlags::new(),
         pointer,
         value::OBJECT_SLOTS_OFFSET,
     );
-    let index = builder.ins().load(types::I64, MemFlags::new(), cache, 8);
+    let index = builder.ins().load(types::I64, MemFlags::new(), entry, 8);
     let offset = builder.ins().imul_imm(index, 8);
     let address = builder.ins().iadd(slots, offset);
     let found = builder.ins().load(types::F64, MemFlags::new(), address, 0);
@@ -277,7 +315,10 @@ pub(super) fn get_named<'a>(
 
     builder.switch_to_block(slow);
     let key = static_key(builder, ctx, name)?;
-    let call = builder.ins().call(ops.get_cached, &[object, key, cache]);
+    let ways = builder.ins().iconst(types::I64, ways as i64);
+    let call = builder
+        .ins()
+        .call(ops.get_cached, &[object, key, cache, ways]);
     let value = builder.inst_results(call)[0];
     emit_exception_check(builder, ctx, flow)?;
     builder.ins().jump(join, &[BlockArg::Value(value)]);
@@ -349,17 +390,13 @@ pub(super) fn get_computed<'a>(
     let entry = keyed_entry(builder, key, cache);
     let cached_shape = builder.ins().load(types::I64, MemFlags::new(), entry, 0);
     let same_shape = builder.ins().icmp(IntCC::Equal, shape, cached_shape);
-    builder
-        .ins()
-        .brif(same_shape, check_key, &[], slow, &[]);
+    builder.ins().brif(same_shape, check_key, &[], slow, &[]);
 
     // The string a key resolves to is immutable, so the same key value always
     // reaches the same slot and comparing the bit patterns is enough.
     builder.switch_to_block(check_key);
     let cached_key = builder.ins().load(types::I64, MemFlags::new(), entry, 16);
-    let wanted = builder
-        .ins()
-        .bitcast(types::I64, MemFlags::new(), key);
+    let wanted = builder.ins().bitcast(types::I64, MemFlags::new(), key);
     let same_key = builder.ins().icmp(IntCC::Equal, cached_key, wanted);
     builder.ins().brif(same_key, fast, &[], slow, &[]);
 
@@ -429,15 +466,11 @@ pub(super) fn set_computed<'a>(
     let entry = keyed_entry(builder, key, cache);
     let cached_shape = builder.ins().load(types::I64, MemFlags::new(), entry, 0);
     let same_shape = builder.ins().icmp(IntCC::Equal, shape, cached_shape);
-    builder
-        .ins()
-        .brif(same_shape, check_key, &[], slow, &[]);
+    builder.ins().brif(same_shape, check_key, &[], slow, &[]);
 
     builder.switch_to_block(check_key);
     let cached_key = builder.ins().load(types::I64, MemFlags::new(), entry, 16);
-    let wanted = builder
-        .ins()
-        .bitcast(types::I64, MemFlags::new(), key);
+    let wanted = builder.ins().bitcast(types::I64, MemFlags::new(), key);
     let same_key = builder.ins().icmp(IntCC::Equal, cached_key, wanted);
     builder.ins().brif(same_key, fast, &[], slow, &[]);
 
@@ -476,7 +509,7 @@ pub(super) fn set_named<'a>(
     value: Value,
 ) -> Result<Value, Error> {
     let ops = ops(ctx)?;
-    let Some(cache) = ctx.inline_cache(builder) else {
+    let Some((cache, ways)) = ctx.named_inline_cache(builder) else {
         let key = static_key(builder, ctx, name)?;
         return set(builder, ctx, flow, object, key, value);
     };
@@ -505,22 +538,18 @@ pub(super) fn set_named<'a>(
         pointer,
         value::OBJECT_SHAPE_OFFSET,
     );
-    let cached = builder.ins().load(types::I64, MemFlags::new(), cache, 0);
-    let hit = builder.ins().icmp(
-        cranelift_codegen::ir::condcodes::IntCC::Equal,
-        shape,
-        cached,
-    );
-    builder.ins().brif(hit, fast, &[], slow, &[]);
+    emit_shape_probe(builder, shape, cache, ways, fast, slow);
 
     builder.switch_to_block(fast);
+    let entry = builder.block_params(fast)[0];
+    let entry = builder.ins().iadd(cache, entry);
     let slots = builder.ins().load(
         types::I64,
         MemFlags::new(),
         pointer,
         value::OBJECT_SLOTS_OFFSET,
     );
-    let index = builder.ins().load(types::I64, MemFlags::new(), cache, 8);
+    let index = builder.ins().load(types::I64, MemFlags::new(), entry, 8);
     let offset = builder.ins().imul_imm(index, 8);
     let address = builder.ins().iadd(slots, offset);
     builder.ins().store(MemFlags::new(), value, address, 0);
@@ -528,9 +557,10 @@ pub(super) fn set_named<'a>(
 
     builder.switch_to_block(slow);
     let key = static_key(builder, ctx, name)?;
+    let ways = builder.ins().iconst(types::I64, ways as i64);
     let call = builder
         .ins()
-        .call(ops.set_cached, &[object, key, value, cache]);
+        .call(ops.set_cached, &[object, key, value, cache, ways]);
     let result = builder.inst_results(call)[0];
     emit_exception_check(builder, ctx, flow)?;
     builder.ins().jump(join, &[BlockArg::Value(result)]);

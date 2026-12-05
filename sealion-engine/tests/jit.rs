@@ -871,6 +871,130 @@ fn map_iteration_accessors_return_arrays() {
 }
 
 #[test]
+fn map_stays_correct_at_scale() {
+    // The entry index replaces a linear scan, so a map has to keep insertion
+    // order, overwrite in place and survive a delete of a key it still has to
+    // be able to find. Tombstones are swept once they outnumber live entries,
+    // which 200 deletes out of 256 entries reaches.
+    assert_eq!(
+        run(r#"var m = new Map();
+               for (var i = 0; i < 256; i = i + 1) { m.set(i, i * 3); }
+               var sum = 0;
+               for (var i = 0; i < 256; i = i + 1) { sum = sum + m.get(i); }
+               sum;"#),
+        97920
+    );
+    assert_eq!(
+        run(r#"var m = new Map();
+               for (var i = 0; i < 256; i = i + 1) { m.set(i, i); }
+               for (var i = 0; i < 256; i = i + 2) { m.delete(i); }
+               m.size * 1000 + m.get(1) + (m.has(2) ? 0 : 100) + m.keys().length;"#),
+        128229
+    );
+    // A key that comes back after a delete moves to the end of the order.
+    assert_eq!(
+        run(r#"var m = new Map();
+               m.set("a", 1); m.set("b", 2); m.delete("a"); m.set("a", 3);
+               var keys = "";
+               m.forEach(function (v, k) { keys = keys + k; });
+               keys === "ba" ? m.size : 0;"#),
+        2
+    );
+    // `set` on a live key keeps its position and its value is the new one.
+    assert_eq!(
+        run(r#"var m = new Map();
+               for (var i = 0; i < 32; i = i + 1) { m.set(i, 0); }
+               for (var i = 0; i < 32; i = i + 1) { m.set(i, i); }
+               m.keys()[0] * 1000 + m.get(31);"#),
+        31
+    );
+    // More tombstones than live entries sweeps them, keeping the order.
+    assert_eq!(
+        run(r#"var m = new Map();
+               for (var i = 0; i < 64; i = i + 1) { m.set(i, i); }
+               for (var i = 0; i < 40; i = i + 1) { m.delete(i); }
+               m.size * 10000 + m.keys()[0] * 100 + m.get(41);"#),
+        244041
+    );
+    // SameValueZero: one key for -0 and 0, one for every NaN, identity for
+    // strings and objects.
+    assert_eq!(
+        run("var m = new Map(); m.set(-0, 1); m.set(0, 2); m.size;"),
+        1
+    );
+    assert_eq!(run("var m = new Map(); m.set(-0, 1); m.get(0);"), 1);
+    assert_eq!(
+        run("var m = new Map(); m.set(NaN, 1); m.set(NaN, 2); m.get(NaN);"),
+        2
+    );
+    assert_eq!(
+        run(r#"var m = new Map(); m.set("1", 1); m.set(1, 2); m.size;"#),
+        2
+    );
+    assert_eq!(
+        run(
+            r#"var a = {}; var b = {}; var m = new Map(); m.set(a, 1); m.set(b, 2);
+               (m.get(a) === 1 && m.get(b) === 2) ? m.size : 0;"#
+        ),
+        2
+    );
+    // A value read through the entry index is the one the key was set with.
+    assert_eq!(
+        run(r#"var m = new Map();
+               for (var i = 0; i < 64; i = i + 1) { m.set(i * 7919 % 64, i); }
+               m.get(3 * 7919 % 64);"#),
+        3
+    );
+}
+
+#[test]
+fn property_sites_serve_several_shapes() {
+    // One access site, eight layouts: the inline cache remembers enough of them
+    // that the answer does not depend on how recently a shape was seen.
+    assert_eq!(
+        run(r#"function read(o) { return o.a + o.b + o.c + o.d; }
+               var objs = [];
+               for (var i = 0; i < 8; i = i + 1) {
+                   objs.push(i === 0 ? { a: 1, b: 1, c: 1, d: 1 }
+                            : i === 1 ? { d: 1, c: 1, b: 1, a: 1 }
+                            : i === 2 ? { a: 1, b: 1, c: 1, d: 1, e: 9 }
+                            : i === 3 ? { b: 1, a: 1, d: 1, c: 1 }
+                            : i === 4 ? { a: 1, b: 1, c: 1, d: 1, e: 9, f: 9 }
+                            : i === 5 ? { q: 1, a: 1, b: 1, c: 1, d: 1 }
+                            : i === 6 ? { a: 1, x: 1, b: 1, c: 1, d: 1 }
+                            : { d: 1, a: 1, b: 1, c: 1 });
+               }
+               var sum = 0;
+               for (var p = 0; p < 4; p = p + 1) {
+                   for (var i = 0; i < 8; i = i + 1) { sum = sum + read(objs[i]); }
+               }
+               sum;"#),
+        128
+    );
+    // A shape that changes between accesses still reads the right slot: the
+    // fast path trusts a shape match and nothing else.
+    assert_eq!(
+        run(r#"var o = { a: 1 };
+               function bump(o, n) { o.a = n; o.b = n; o.c = n; return o.a + o.b + o.c; }
+               var sum = 0;
+               for (var i = 0; i < 8; i = i + 1) { sum = sum + bump(o, i); }
+               sum;"#),
+        84
+    );
+    // Two sites on the same object, one read after the other site added a
+    // property: the first site's cached slot index must not be reused.
+    assert_eq!(
+        run(r#"var o = { a: 1, b: 2 };
+               function reads(o) { return o.b; }
+               function adds(o) { o.z = 9; return o.z; }
+               var first = reads(o);
+               adds(o);
+               reads(o) * 100 + first + o.b;"#),
+        204
+    );
+}
+
+#[test]
 fn array_constructor_and_method_references() {
     assert_eq!(run("Array.isArray([]) ? 1 : 0;"), 1);
     assert_eq!(run("Array.isArray({}) ? 0 : 1;"), 1);

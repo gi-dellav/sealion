@@ -8,9 +8,9 @@ the dynamic (JIT) runtime off the slow path:
 2. **Shapes and slots.** An object's named properties live in a slot array
    described by a shared, canonical *shape*, so a read is a pointer comparison
    and an indexed load instead of a scan of name/value pairs.
-3. **Inline caches.** A statically named access site remembers the shape it last
-   served and the slot that shape gave the key, and serves a same-shape receiver
-   inline.
+3. **Inline caches.** A statically named access site remembers the shapes it
+   last served and the slot each gave the key, and serves a matching receiver
+   inline, however many layouts that site sees.
 
 Together with allocation-free method-name dispatch (section 6) these took a
 property-assignment loop over four names from ~102x the C time to ~27x. The
@@ -110,30 +110,45 @@ the object's shape pointer changes, so the next access misses and refills.
 
 The cells live in one writable data object, `sealion_inline_caches`, declared per
 module. The pool is sized from the module — `compiler::inline_cache_slots` takes
-eight cells per distinct string literal, clamped to 256..=4096 — so a small
-program does not carry a large zeroed data section in its artifact. Each
-statically named access site claims one cell at compile time:
+sixty-four cells per distinct string literal (eight sites, at eight cells each),
+clamped to 256..=4096 — so a small program does not carry a large zeroed data
+section in its artifact. Each statically named access site claims
+`NAMED_CACHE_WAYS` (eight) cells at compile time, i.e. eight ways of
 
 ```text
 cell = [ shape: *const Shape, index: u64 ]
 ```
 
+and falls back to a single cell when the pool has less room than that, which is
+also the shape of the cache the `perfbench` cases had before it became
+polymorphic.
+
 For `o.a` as a *read* (`compiler::object::get_named`):
 
 ```text
     if (tag(o) != TAG_OBJECT) goto slow
-    shape  = load(o + OBJECT_SHAPE_OFFSET)
-    cached = load(cell)
-    if (shape != cached) goto slow
+    shape = load(o + OBJECT_SHAPE_OFFSET)
+    for way in 0..ways:
+        if (shape == load(cache + 16 * way)) goto fast(cache + 16 * way)
+    goto slow
+fast(way):
     values = load(o + OBJECT_SLOTS_OFFSET)
-    index  = load(cell + 8)
+    index  = load(way + 8)
     v      = load(values + 8 * index)
     goto join(v)
 slow:
     k = call sealion_string_key(...)            # section 2
-    v = call sealion_object_get_cached(o, k, cell)
+    v = call sealion_object_get_cached(o, k, cache, ways)
 join(v):
 ```
+
+The ways are probed in order and the first free way is filled, so a monomorphic
+site pays one comparison — its shape is in way 0 — while a site that serves
+several layouts still hits inline. Before this, a site remembered one shape, and
+a loop that rotated over eight layouts (one object built in each property order)
+called back into the host on *every* access: `perfbench/shapes` measured that
+cliff at 112 ms against 26 ms for the monomorphic loop, and eight ways bring it
+down to 31 ms.
 
 A write is the same guard with a store and `sealion_object_set_cached`. Two
 details keep this correct without a runtime check on the fast path:
@@ -147,13 +162,17 @@ details keep this correct without a runtime check on the fast path:
 
 The host helpers (`sealion_object_get_cached`, `sealion_object_set_cached`)
 otherwise run the ordinary `[[Get]]`/`[[Set]]` path, then call `fill_cache` when
-`slot_index` reports an own slot. Array elements, `length`, map `size`, virtual
-methods and prototype hits never fill the cache, so those keys simply stay on the
-call path forever — correct, just not cached. A computed key (`o[k]`) has no
-cell: it is only known at run time, so it always takes the call path.
+`slot_index` reports an own slot; `fill_cache` refreshes the way that already
+holds the shape, or fills the first free way, or replaces the last one when they
+are all taken. Array elements, `length`, map `size`, virtual methods and
+prototype hits never fill the cache, so those keys simply stay on the call path
+forever — correct, just not cached. A computed key (`o[k]`) uses a separate
+hashed cache of `KEYED_CACHE_WAYS` entries, since the key has to be compared as
+well as the shape.
 
 When a module has more statically named sites than the pool has cells, the extra
-sites are compiled as plain calls; nothing else changes.
+sites claim a single cell and keep a one-way cache, and any still left over are
+compiled as plain calls; nothing else changes.
 `accesses_past_the_inline_cache_pool_still_work` covers that case.
 
 ## 5. Invariants worth remembering
@@ -163,7 +182,8 @@ sites are compiled as plain calls; nothing else changes.
 * `shape` is never null and never reused for a different name list taken out of
   insertion order.
 * A cache cell is written only by the helper for the site that owns it, and only
-  with `(receiver.shape, own slot index)`.
+  with `(receiver.shape, own slot index)`; a site writes `ways` cells at most,
+  never past the cells it claimed.
 * Shapes and their name lists outlive every object that points at them.
 
 ## 6. Method names without decoding

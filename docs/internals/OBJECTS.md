@@ -35,7 +35,7 @@ pub(super) struct JsObject {
     pub(super) shape: *const Shape,              // the own property layout
     pub(super) slots: Slots,                     // the own property values
     pub(super) elements: Option<Vec<f64>>,       // dense index range: arrays
-    pub(super) entries: Option<Vec<(f64, f64)>>, // key/value pairs: Map
+    pub(super) entries: Option<MapEntries>,      // key/value pairs: Map
     pub(super) date: Option<f64>,                // time value: Date
     pub(super) prototype: Option<*mut JsObject>,
     pub(super) owner: Option<f64>,
@@ -51,6 +51,13 @@ than by a tag or a class pointer:
 | Plain object (`{}`) | `None` | `None` | `Object.prototype` |
 | Array (`[]`) | `Some` | `None` | `Array.prototype` |
 | Map (`new Map()`) | `None` | `Some` | `Object.prototype` |
+
+A map's `MapEntries` (`jit::maps`) holds the pairs in insertion order and a hash
+index over the keys, so `get`, `set`, `has` and `delete` cost the same whatever
+the size of the map; a delete leaves a tombstone and the tombstones are swept
+once they outnumber the live entries. Keys are compared with SameValueZero, so
+`-0` and `0` are one key and every `NaN` is one key. `perfbench/maps` measures
+it against an open-addressing hash table in C.
 
 Named properties always live in the slot array, described by the object's
 [`Shape`](INLINE_CACHES.md): `shape.names[i]` names the value at `slots[i]`, and

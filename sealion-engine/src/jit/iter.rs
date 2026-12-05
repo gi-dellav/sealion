@@ -51,7 +51,7 @@ fn kind_of(value: f64) -> Kind {
 
 fn entry_at(value: f64, index: usize) -> Option<(f64, f64)> {
     let pointer = object_pointer(value)?;
-    unsafe { &*pointer }.entries.as_ref()?.get(index).copied()
+    unsafe { &*pointer }.entries.as_ref()?.entry_at(index)
 }
 
 fn length(iterator: &Iterator) -> usize {
@@ -61,7 +61,12 @@ fn length(iterator: &Iterator) -> usize {
             .unwrap_or(0),
         Kind::String => with_string(iterator.target, |text| text.len()).unwrap_or(0),
         Kind::Map => object_pointer(iterator.target)
-            .and_then(|pointer| unsafe { &*pointer }.entries.as_ref().map(Vec::len))
+            .and_then(|pointer| {
+                unsafe { &*pointer }
+                    .entries
+                    .as_ref()
+                    .map(|entries| entries.len())
+            })
             .unwrap_or(0),
         Kind::ArrayLike => {
             let length = to_number_value(get_property(iterator.target, "length"));

@@ -8,7 +8,7 @@
 //!
 //! The specification lives in `docs/internals/IMPORT_EXPORT.md`.
 
-use cranelift_codegen::ir::{InstBuilder, Value};
+use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use oxc_ast::ast::{Class, Declaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind};
 
@@ -47,7 +47,12 @@ pub(super) fn namespace_read(
     let ops = ops(ctx)?;
     let key = super::object::static_key(builder, ctx, name)?;
     let call = match ctx.inline_cache(builder) {
-        Some(cache) => builder.ins().call(ops.get_cached, &[namespace, key, cache]),
+        Some(cache) => {
+            let ways = builder.ins().iconst(types::I64, 1);
+            builder
+                .ins()
+                .call(ops.get_cached, &[namespace, key, cache, ways])
+        }
         None => builder.ins().call(ops.get, &[namespace, key]),
     };
     Ok(builder.inst_results(call)[0])
@@ -65,9 +70,10 @@ pub(super) fn namespace_write(
     let key = super::object::static_key(builder, ctx, name)?;
     match ctx.inline_cache(builder) {
         Some(cache) => {
+            let ways = builder.ins().iconst(types::I64, 1);
             builder
                 .ins()
-                .call(ops.set_cached, &[namespace, key, value, cache]);
+                .call(ops.set_cached, &[namespace, key, value, cache, ways]);
         }
         None => {
             builder.ins().call(ops.set, &[namespace, key, value]);

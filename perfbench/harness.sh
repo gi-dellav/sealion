@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Shared perfbench harness for one item directory.
-# Expects <item>/<item>.js, <item>/<item>.c and <item>/<item>.py.
+# Expects <item>/<item>.js; <item>/<item>.c and <item>/<item>.py are optional
+# references. An item with neither runs on the JS backends only and reports no
+# ratio to C.
 # Invoked by <item>/bench.sh.
 #
 # usage: harness.sh <item-dir>
@@ -16,16 +18,21 @@ BUILD=$ITEM_DIR/build
 RUNS=${RUNS:-50}
 PYTHON_RUNS=${PYTHON_RUNS:-10}
 
-for f in "$JS" "$PY" "$CSRC"; do
-    if [ ! -f "$f" ]; then
-        echo "error: missing $f" >&2
-        exit 1
-    fi
-done
+if [ ! -f "$JS" ]; then
+    echo "error: missing $JS" >&2
+    exit 1
+fi
+
+have_c=1
+have_ref_py=1
+[ -f "$CSRC" ] || have_c=0
+[ -f "$PY" ] || have_ref_py=0
 
 mkdir -p "$BUILD"
 
-if [ -n "${CC:-}" ]; then
+if [ "$have_c" -eq 0 ]; then
+    CC_BIN=
+elif [ -n "${CC:-}" ]; then
     CC_BIN=$CC
 elif command -v cc >/dev/null 2>&1; then
     CC_BIN=cc
@@ -46,13 +53,21 @@ have_python=1
 command -v sealionjs >/dev/null 2>&1 || have_sealion=0
 command -v node >/dev/null 2>&1 || have_node=0
 command -v python3 >/dev/null 2>&1 || have_python=0
+[ "$have_ref_py" -eq 1 ] || have_python=0
 
 echo "== $ITEM"
 
-echo "compiling C with $CC_BIN"
-c_compile_start=$(now_ns)
-"$CC_BIN" -O2 -fno-pic -no-pie -o "$BUILD/${ITEM}_c" "$CSRC" -lm || exit 1
-c_compile_end=$(now_ns)
+c_compile_start=0
+c_compile_end=0
+c_sum="n/a"
+if [ "$have_c" -eq 1 ]; then
+    echo "compiling C with $CC_BIN"
+    c_compile_start=$(now_ns)
+    "$CC_BIN" -O2 -fno-pic -no-pie -o "$BUILD/${ITEM}_c" "$CSRC" -lm || exit 1
+    c_compile_end=$(now_ns)
+else
+    echo "note: no $ITEM.c reference; JS backends only, no ratio to C"
+fi
 
 aot_ok=0
 artifact_ok=0
@@ -87,8 +102,13 @@ fi
 awk -v c_start="$c_compile_start" -v c_end="$c_compile_end" \
     -v s_start="$sealion_compile_start" -v s_end="$sealion_compile_end" \
     -v a_start="$artifact_compile_start" -v a_end="$artifact_compile_end" \
+    -v have_c="$have_c" \
     -v have_sealion="$have_sealion" -v aot_ok="$aot_ok" -v artifact_ok="$artifact_ok" 'BEGIN {
-    printf "compile time  C: %.1f ms", (c_end - c_start) / 1000000
+    if (have_c == 1) {
+        printf "compile time  C: %.1f ms", (c_end - c_start) / 1000000
+    } else {
+        printf "compile time  C: none"
+    }
     if (have_sealion == 0) {
         printf "   Sealion: not installed\n"
         exit
@@ -152,8 +172,12 @@ time_cmd() {
 
 echo
 echo "checksums"
-c_sum=$("$BUILD/${ITEM}_c")
-printf "%-16s %s\n" "C" "$c_sum"
+if [ "$have_c" -eq 1 ]; then
+    c_sum=$("$BUILD/${ITEM}_c")
+    printf "%-16s %s\n" "C" "$c_sum"
+else
+    printf "%-16s %s\n" "C" "no reference, skipped"
+fi
 
 aot_sum="n/a"
 if [ "$aot_ok" -eq 1 ]; then
@@ -188,12 +212,16 @@ if [ "$have_python" -eq 1 ]; then
     py_sum=$(python3 "$PY")
     printf "%-16s %s\n" "Python" "$py_sum"
 else
-    printf "%-16s %s\n" "Python" "not found, skipped"
+    printf "%-16s %s\n" "Python" "no reference, skipped"
 fi
 
 checks_ok=1
-for sum in "$aot_sum" "$jit_sum" "$node_sum" "$py_sum"; do
-    if [ "$sum" != "n/a" ] && [ "$sum" != "$c_sum" ]; then
+reference_sum=""
+for sum in "$c_sum" "$aot_sum" "$jit_sum" "$node_sum" "$py_sum"; do
+    [ "$sum" = "n/a" ] && continue
+    if [ -z "$reference_sum" ]; then
+        reference_sum=$sum
+    elif [ "$sum" != "$reference_sum" ]; then
         checks_ok=0
     fi
 done
@@ -205,7 +233,9 @@ fi
 
 echo
 echo "timings (AOT runs the prebuilt executable; JIT loads a precompiled artifact, so parse and codegen are excluded)"
-time_cmd "C" "$RUNS" "$BUILD/${ITEM}_c"
+if [ "$have_c" -eq 1 ]; then
+    time_cmd "C" "$RUNS" "$BUILD/${ITEM}_c"
+fi
 if [ "$aot_ok" -eq 1 ]; then
     time_cmd "Sealion AOT" "$RUNS" "$BUILD/${ITEM}_sealion"
 fi

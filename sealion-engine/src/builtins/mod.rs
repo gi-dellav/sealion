@@ -256,30 +256,32 @@ impl Builtins {
             let set_id =
                 module.declare_function("sealion_object_set", Linkage::Import, &ternary_sig)?;
             funcs.insert("sealion_object_set", set_id);
-            let get_cached_sig = make_f64_pair_i64_to_f64_signature(module);
+            let get_cached_sig = make_f64_pair_i64_pair_to_f64_signature(module);
             let get_cached_id = module.declare_function(
                 "sealion_object_get_cached",
                 Linkage::Import,
                 &get_cached_sig,
             )?;
             funcs.insert("sealion_object_get_cached", get_cached_id);
+            let get_keyed_sig = make_f64_pair_i64_to_f64_signature(module);
             let get_keyed_id = module.declare_function(
                 "sealion_object_get_keyed",
                 Linkage::Import,
-                &get_cached_sig,
+                &get_keyed_sig,
             )?;
             funcs.insert("sealion_object_get_keyed", get_keyed_id);
-            let set_cached_sig = make_f64_triple_i64_to_f64_signature(module);
+            let set_cached_sig = make_f64_triple_i64_pair_to_f64_signature(module);
             let set_cached_id = module.declare_function(
                 "sealion_object_set_cached",
                 Linkage::Import,
                 &set_cached_sig,
             )?;
             funcs.insert("sealion_object_set_cached", set_cached_id);
+            let set_keyed_sig = make_f64_triple_i64_to_f64_signature(module);
             let set_keyed_id = module.declare_function(
                 "sealion_object_set_keyed",
                 Linkage::Import,
-                &set_cached_sig,
+                &set_keyed_sig,
             )?;
             funcs.insert("sealion_object_set_keyed", set_keyed_id);
 
@@ -659,6 +661,30 @@ fn make_f64_pair_i64_to_f64_signature(module: &mut ObjectModule) -> Signature {
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(types::F64));
     sig.params.push(AbiParam::new(types::F64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::F64));
+    sig
+}
+
+/// `(f64, f64, i64, i64) -> f64`, for a cached property read over `ways` shapes.
+fn make_f64_pair_i64_pair_to_f64_signature(module: &mut ObjectModule) -> Signature {
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(types::F64));
+    sig.params.push(AbiParam::new(types::F64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::F64));
+    sig
+}
+
+/// `(f64, f64, f64, i64, i64) -> f64`, for a cached property write over `ways`
+/// shapes.
+fn make_f64_triple_i64_pair_to_f64_signature(module: &mut ObjectModule) -> Signature {
+    let mut sig = module.make_signature();
+    for _ in 0..3 {
+        sig.params.push(AbiParam::new(types::F64));
+    }
+    sig.params.push(AbiParam::new(types::I64));
     sig.params.push(AbiParam::new(types::I64));
     sig.returns.push(AbiParam::new(types::F64));
     sig

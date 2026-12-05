@@ -16,6 +16,7 @@ use oxc_ast::ast::BlockStatement;
 use crate::{
     Error, IrFunction,
     builtins::Builtins,
+    jit::objects::{NAMED_CACHE_STRIDE, NAMED_CACHE_WAYS},
     plan::{FunctionBodyPlan, Program, ScopeId},
     value,
 };
@@ -49,16 +50,21 @@ use support::{
 
 /// Bytes per inline cache: the receiver shape and the slot index it served.
 pub const INLINE_CACHE_SIZE: usize = 16;
+const _: () = assert!(INLINE_CACHE_SIZE == NAMED_CACHE_STRIDE);
+
+/// Cells a statically named access site's cache spans.
+pub const NAMED_CACHE_CELLS: usize = NAMED_CACHE_WAYS * NAMED_CACHE_STRIDE / INLINE_CACHE_SIZE;
 /// The pool is sized from the module instead of being a fixed constant, so a
 /// small program does not carry a large zeroed data section in its artifact.
 pub const INLINE_CACHE_MIN_SLOTS: usize = 256;
 pub const INLINE_CACHE_MAX_SLOTS: usize = 4096;
 
-/// Eight access sites per distinct string literal, clamped. A module with more
-/// statically named sites than this keeps the rest on the call path.
+/// Eight access sites per distinct string literal, clamped, at
+/// [`NAMED_CACHE_WAYS`] cells each. A module with more statically named sites
+/// than this gives the rest a single-cell cache.
 pub fn inline_cache_slots(strings: usize) -> usize {
     strings
-        .saturating_mul(8)
+        .saturating_mul(8 * NAMED_CACHE_CELLS)
         .clamp(INLINE_CACHE_MIN_SLOTS, INLINE_CACHE_MAX_SLOTS)
 }
 
@@ -126,6 +132,17 @@ impl<'a> CodegenCtx<'a> {
     /// pool is exhausted (the access then stays on the call path).
     fn inline_cache(&self, builder: &mut FunctionBuilder) -> Option<Value> {
         self.inline_cache_of(builder, 1)
+    }
+
+    /// The cache of a statically named property site and the number of shapes
+    /// it remembers. The pool gives a site [`NAMED_CACHE_WAYS`] cells while it
+    /// can and one cell afterwards, so a site never probes or fills more ways
+    /// than it owns.
+    fn named_inline_cache(&self, builder: &mut FunctionBuilder) -> Option<(Value, usize)> {
+        if let Some(cache) = self.inline_cache_of(builder, NAMED_CACHE_CELLS) {
+            return Some((cache, NAMED_CACHE_WAYS));
+        }
+        self.inline_cache(builder).map(|cache| (cache, 1))
     }
 
     /// The address of `cells` fresh inline-cache cells, for a site whose cache
